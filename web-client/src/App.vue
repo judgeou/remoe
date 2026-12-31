@@ -1081,6 +1081,7 @@ onBeforeUnmount(() => {
         @login-other="loginOtherAccount"
         @create="registerAccount"
         @recover="recover"
+        @clear-error="accountError = ''"
       />
       <details class="legacy-connect">
         <summary>使用临时邀请 URL</summary>

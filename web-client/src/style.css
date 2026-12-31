@@ -59,16 +59,14 @@ button:disabled { opacity: .45; cursor: default; }
 .text-button { padding: 7px 2px; background: transparent; color: #9fb0c2; }
 .icon-button { padding: 8px 10px; background: transparent; color: #aab7c5; font-size: 18px; }
 .icon-button.danger { color: #ff827c; }
-.inline-actions, .account-actions { display: flex; align-items: center; gap: 10px; }
+.inline-actions { display: flex; align-items: center; gap: 10px; }
 .notice { padding: 11px 13px; border-radius: 9px; background: #18222d; }
 .notice.error { color: #ff918b; background: rgba(130, 34, 34, .22); }
 .loading-state { padding: 20vh 0; text-align: center; color: #8d99a8; }
 
-.account-panel, .device-panel { max-width: 860px; margin: 0 auto; }
-.account-panel { padding-top: 8vh; }
-.account-panel .account-actions { margin: 28px 0 12px; }
-.recovery-form { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 12px; margin-top: 16px; }
-.legacy-connect { max-width: 860px; margin: 28px auto 0; color: #8d99a8; }
+.device-panel { max-width: 860px; margin: 0 auto; }
+.legacy-connect { max-width: 936px; margin: 22px auto 0; color: #8d99a8; font-size: 14px; }
+@media (max-width: 760px) { .legacy-connect { max-width: 480px; } }
 .legacy-connect summary, .security-panel summary { cursor: pointer; font-weight: 700; }
 .legacy-connect form { margin-top: 12px; }
 
@@ -279,8 +277,7 @@ body.touch-control-active .viewer-video { touch-action: none; }
   .dashboard-title { align-items: start; }
   .host-card { grid-template-columns: auto minmax(0, 1fr) auto; }
   .host-card .icon-button { display: none; }
-  .pair-fields, .recovery-form { grid-template-columns: 1fr; }
-  .account-actions { align-items: stretch; flex-direction: column; }
+  .pair-fields { grid-template-columns: 1fr; }
   .android-bind-heading, .qr-card { align-items: stretch; flex-direction: column; }
   .qr-card img { align-self: center; width: min(280px, 100%); }
   .diagnostics-page { padding: 30px 16px; }

@@ -128,3 +128,11 @@ test('other-passkey login deliberately offers every locally known credential', a
   expect(requests[0].body).toEqual({ credentialIds: [first, second] });
   expect(localStorage.getItem('remoe_active_credential_id')).toBe(first);
 });
+
+test('cancelled passkey login offers recovery without surfacing raw WebAuthn errors', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ challenge: 'example' })));
+  startAuthentication.mockRejectedValueOnce(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError'));
+  await expect(login()).rejects.toThrow('账号恢复码');
+  startAuthentication.mockRejectedValueOnce(new Error('Network failed'));
+  await expect(loginWithOtherPasskey()).rejects.toThrow('Network failed');
+});

@@ -75,7 +75,7 @@ const errorMessages: Record<string, string> = {
   'Host not found': '找不到这台 Host',
   'Pairing code is invalid or expired': '配对码无效或已经过期',
   'The last passkey cannot be removed': '不能删除账号最后一个 passkey',
-  'Passkey is not registered': '当前 passkey 不属于这个服务，请尝试“使用其他 passkey”或账号恢复码',
+  'Passkey is not registered': '当前通行密钥未在本站注册，请使用其他通行密钥或账号恢复码。',
   'Binding cannot be changed in its current state': '绑定状态已改变，请重新开始',
   'Binding not found': '找不到这次绑定，请重新开始',
 };
@@ -200,7 +200,13 @@ async function authenticate(credentialIds: string[]): Promise<CredentialActionRe
   const options = await request<PublicKeyCredentialRequestOptionsJSON>('/api/auth/login/options', {
     method: 'POST', body: JSON.stringify({ credentialIds }),
   });
-  const credential = await startAuthentication({ optionsJSON: options });
+  const credential = await startAuthentication({ optionsJSON: options }).catch((error: unknown) => {
+    if (error instanceof Error && (error.name === 'NotAllowedError' ||
+        (error.cause instanceof Error && error.cause.name === 'NotAllowedError'))) {
+      throw new Error('未完成通行密钥验证。请重试；如果换了电脑，也可以使用账号恢复码登录。');
+    }
+    throw error;
+  });
   await request('/api/auth/login/verify', { method: 'POST', body: JSON.stringify(credential) });
   return { credentialStored: rememberCredentialId(credential.id) };
 }
