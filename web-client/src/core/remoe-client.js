@@ -1,5 +1,6 @@
 import {
   FRAME_FLAG_KEY,
+  INPUT_TYPE,
   SIGNAL_TYPE,
   SignalFrameBuffer,
   VideoDecodeGate,
@@ -91,6 +92,9 @@ export class RemoeBrowserClient {
   #assembler = new VideoFrameAssembler();
   #decodeGate = new VideoDecodeGate();
   #firstFrameNotified = false;
+  #firstFrameTimer = null;
+  #firstFrameStage = 'no-video';
+  #lastWake = Number.NEGATIVE_INFINITY;
   #decodeReceiveTimes = new Map();
   #statsStartedAt = 0;
   #statsBytes = 0;
@@ -202,6 +206,7 @@ export class RemoeBrowserClient {
     this.#fileReceiver.reset();
     this.#fileAck?.reject(new Error('文件传输已断开'));
     this.#fileAck = null;
+    clearTimeout(this.#firstFrameTimer);
     if (this.#clockTimer) clearInterval(this.#clockTimer);
     try { this.#decoder?.close(); } catch { /* already closed */ }
     try { this.#control?.close(); } catch { /* already closed */ }
@@ -212,6 +217,30 @@ export class RemoeBrowserClient {
   }
 
   resumeAudio() { this.#audioPlayer?.resume(); }
+
+  // StreamReady has opened the input channel, but the normal toolbar needs a decoded frame.
+  // Never send pointer events from a timer: the display may be deliberately off.
+  wakeDisplay() {
+    if (this.#stopped || !this.#inputReady || this.#firstFrameNotified ||
+        this.#control?.readyState !== 'open' || performance.now() - this.#lastWake < 1500) return false;
+    try {
+      if (!this.sendInput({ type: INPUT_TYPE.mouseMoveRelative, value1: 1, value2: 0 })) return false;
+      this.#lastWake = performance.now();
+      this.#requestKeyFrame();
+      return true;
+    } catch { return false; }
+  }
+
+  #awaitFirstFrame(attempt = 0) {
+    // Bounded keyframe probes also cover zero incoming fragments (no loss event).
+    const delays = [1500, 3000, 5000];
+    this.#firstFrameTimer = setTimeout(() => {
+      if (this.#stopped || this.#firstFrameNotified || this.#control?.readyState !== 'open') return;
+      this.#events.onFrameWait?.(this.#firstFrameStage);
+      try { this.#requestKeyFrame(); } catch { return; }
+      if (attempt + 1 < delays.length) this.#awaitFirstFrame(attempt + 1);
+    }, delays[attempt]);
+  }
 
   setPerformanceVisible(visible) {
     this.#showEncoding = visible === true;
@@ -576,6 +605,7 @@ export class RemoeBrowserClient {
           this.#statsFrames += 1;
           if (!this.#firstFrameNotified) {
             this.#firstFrameNotified = true;
+            clearTimeout(this.#firstFrameTimer);
             this.#events.onFirstFrame?.(header);
           }
           this.#maybeReportStats();
@@ -592,6 +622,7 @@ export class RemoeBrowserClient {
     this.#events.onStream?.({ ...header, codec, lowLatency: true });
     this.#sendControl(encodeStreamReady());
     this.#inputReady = true;
+    this.#awaitFirstFrame();
     this.#syncEncoding();
     this.#events.onCapabilities?.({
       text: Boolean(this.#extensions & PAIRED_TEXT),
@@ -605,6 +636,7 @@ export class RemoeBrowserClient {
   #handleVideo(value) {
     try {
       const bytes = toBytes(value);
+      if (!this.#firstFrameNotified && this.#firstFrameStage === 'no-video') this.#firstFrameStage = 'fragments';
       this.#statsBytes += bytes.byteLength;
       const { frame, lossDetected } = this.#assembler.consume(bytes);
       const decision = this.#decodeGate.evaluate(frame, lossDetected);
@@ -629,6 +661,7 @@ export class RemoeBrowserClient {
         return;
       }
       const timestamp = Number(decision.frame.timestampUs);
+      if (!this.#firstFrameNotified) this.#firstFrameStage = 'decoding';
       this.#decodeReceiveTimes.set(timestamp, {
         receivedAt: performance.now(),
         hostTimestampUs: timestamp,

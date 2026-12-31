@@ -69,11 +69,11 @@ const accepted = 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=sendonly\r\na=
   'a=fmtp:111 maxaveragebitrate=96000\r\n';
 const rejected = accepted.replace(' 9 ', ' 0 ').replace('a=sendonly', 'a=inactive');
 
-async function open(settings = {}) {
+async function open(settings = {}, events = {}) {
   const onAudioState = vi.fn();
   const onError = vi.fn();
   const client = new RemoeBrowserClient({ websocket: 'wss://offline.invalid', stun: 'stun:offline.invalid' },
-    settings, { onAudioState, onError });
+    settings, { onAudioState, onError, ...events });
   instances.push(client);
   const connecting = client.connect();
   socket.onmessage({ data: 'registered' });
@@ -120,7 +120,67 @@ beforeEach(() => {
 
 afterEach(() => {
   instances.splice(0).forEach((client) => client.stop());
+  vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe('首帧等待与手动唤醒', () => {
+  async function waiting() {
+    const onFrameWait = vi.fn();
+    const onFirstFrame = vi.fn();
+    let output;
+    vi.stubGlobal('VideoDecoder', class {
+      static async isConfigSupported(config) { return { supported: true, config }; }
+      constructor(callbacks) { output = callbacks.output; }
+      configure() {}
+      close() {}
+    });
+    const { client, onError } = await open({}, { onFrameWait, onFirstFrame });
+    expect(client.wakeDisplay()).toBe(false);
+    await bootstrap(answer());
+    vi.useFakeTimers();
+    const control = peer.channels[0];
+    const header = new Uint32Array([MAGIC.stream, 12 | (44 << 16), MAGIC.av1, 2560, 1600, 60, 1, 20000000, 0, 0, 0]);
+    control.onmessage({ data: header.buffer });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onError).not.toHaveBeenCalled();
+    expect(output).toBeTypeOf('function');
+    const inputs = () => control.send.mock.calls.map(([bytes]) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+      .filter(view => view.getUint32(0, true) === MAGIC.input)
+      .map(view => [view.getUint16(8, true), view.getInt32(12, true), view.getInt32(16, true)]);
+    return { client, inputs, onFrameWait, onFirstFrame, output };
+  }
+
+  it('无帧时只发三次有限关键帧请求，绝不自动移动鼠标', async () => {
+    const { inputs, onFrameWait } = await waiting();
+    vi.advanceTimersByTime(1499);
+    expect(inputs()).toEqual([]);
+    vi.advanceTimersByTime(30000);
+    expect(onFrameWait).toHaveBeenCalledWith('no-video');
+    expect(inputs()).toEqual([[10, 0, 0], [10, 0, 0], [10, 0, 0]]);
+  });
+
+  it('仅在明确操作后发送相对移动，不点击，不重连，断开后停止', async () => {
+    const { client, inputs } = await waiting();
+    vi.advanceTimersByTime(2200);
+    expect(client.wakeDisplay()).toBe(true);
+    expect(client.wakeDisplay()).toBe(false);
+    client.stop();
+    vi.advanceTimersByTime(30000);
+    expect(client.wakeDisplay()).toBe(false);
+    expect(inputs()).toEqual([[10, 0, 0], [11, 1, 0], [10, 0, 0]]);
+    expect(FakeSocket.created).toBe(1);
+  });
+
+  it('正常解码首帧后取消探测和唤醒入口', async () => {
+    const { client, inputs, onFrameWait, onFirstFrame, output } = await waiting();
+    output({ timestamp: 0, close() {} });
+    vi.advanceTimersByTime(30000);
+    expect(onFirstFrame).toHaveBeenCalledOnce();
+    expect(client.wakeDisplay()).toBe(false);
+    expect(onFrameWait).not.toHaveBeenCalled();
+    expect(inputs()).toEqual([]);
+  });
 });
 
 describe('配套版 Web 只收声音', () => {

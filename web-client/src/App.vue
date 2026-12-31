@@ -150,6 +150,13 @@ const audioState = ref<keyof typeof audioMessages | null>(null);
 const remoteActive = ref(false);
 const controlActive = ref(false);
 const frameVisible = ref(false);
+const frameWait = ref('');
+const wakeSent = ref(false);
+
+function wakeRemoteDisplay() {
+  if (!frameWait.value || frameVisible.value) return;
+  if (client.value?.wakeDisplay()) wakeSent.value = true;
+}
 const pairedText = ref(false);
 const fileEnabled = ref(false);
 const fileBusy = ref(false);
@@ -451,6 +458,8 @@ function clearFileDownload() {
 }
 
 function leaveRemoteMode() {
+  frameWait.value = '';
+  wakeSent.value = false;
   audioState.value = null;
   pairedText.value = false;
   fileEnabled.value = false;
@@ -740,7 +749,16 @@ async function connect(inviteOverride?: string, receiveAudio = false, audioBitra
         if (frameRenderer) frameRenderer.submit(frame, onPresented);
         else frame.close();
       },
+      onFrameWait: (stage: string) => {
+        if (client.value !== nextClient || frameVisible.value) return;
+        frameWait.value = stage === 'decoding' ? '已收到视频，正在等待解码出画。'
+          : stage === 'fragments' ? '已收到视频数据，正在等待完整关键帧。'
+          : '已连接，尚未收到视频数据。远端屏幕可能已熄灭。';
+      },
       onFirstFrame: () => {
+        if (client.value !== nextClient) return;
+        frameWait.value = '';
+        wakeSent.value = false;
         const target = video();
         if (frameVisible.value) return;
         frameVisible.value = true;
@@ -1220,6 +1238,11 @@ onBeforeUnmount(() => {
     <div v-if="status || details || audioState" class="telemetry">
       <strong id="status" :class="{ error: statusError }">{{ status }}</strong>
       <span id="details">{{ details }}</span>
+      <div v-if="frameWait && !frameVisible" class="frame-wait">
+        <span role="status">{{ frameWait }}</span>
+        <button type="button" @click="wakeRemoteDisplay">{{ wakeSent ? '再次尝试唤醒' : '尝试唤醒屏幕' }}</button>
+        <small>{{ wakeSent ? '已发送轻移鼠标请求，正在等待画面。' : '仅轻移远端鼠标，不点击或输入按键。' }}</small>
+      </div>
       <RemoteAudioStatus
         v-if="!frameVisible && audioState"
         :message="audioMessages[audioState]"
@@ -1231,6 +1254,9 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.frame-wait { display: grid; justify-items: center; gap: 12px; text-align: center; padding: 0 16px; }
+.frame-wait small { color: #a4b4c3; }
+
 .connection-confirmation {
   box-sizing: border-box;
   max-width: min(440px, calc(100vw - 32px));
