@@ -841,7 +841,7 @@ if(BUILD_TESTING)
     # Uses a fake COM object; unlike the capture contract test, no live desktop is acquired.
     add_executable(remoe_frame_release_test tests/desktop_capture_frame_release.cpp)
     target_include_directories(remoe_frame_release_test PRIVATE src)
-    target_link_libraries(remoe_frame_release_test PRIVATE d3d11 dxgi user32 gdi32)
+    target_link_libraries(remoe_frame_release_test PRIVATE d3d11 dxgi user32 gdi32 windowsapp)
     add_test(NAME frame_release COMMAND remoe_frame_release_test)
 
     # Guards the --manage-vdd decision itself. Pure logic (no desktop, no
