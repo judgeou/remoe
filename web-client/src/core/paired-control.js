@@ -1,4 +1,4 @@
-import { MAGIC, PROTOCOL_VERSION } from './protocol.js';
+import { CHANNEL_CODEC, MAGIC, PROTOCOL_VERSION } from './protocol.js';
 
 export const PAIRED_VERSION = 12;
 export const PAIRED_TEXT = 0x40;
@@ -24,12 +24,13 @@ export function pairedAnswerCapabilities(type, sdp) {
   if (firstMedia < 0 || !uniqueSessionAttribute(lines, firstMedia, 'x-remoe-paired', '12')) return fallback;
   return {
     version: PAIRED_VERSION,
-    extensions: PAIRED_TEXT | (uniqueSessionAttribute(lines, firstMedia, 'x-remoe-file', 'FCLP') ? PAIRED_FILE : 0),
+    extensions: PAIRED_TEXT | (uniqueSessionAttribute(lines, firstMedia, 'x-remoe-file', 'FCLP') ? PAIRED_FILE : 0) |
+      (uniqueSessionAttribute(lines, firstMedia, 'x-remoe-webcodecs', '1') ? CHANNEL_CODEC : 0),
   };
 }
 
 const controlMagics = new Set([
-  MAGIC.clientConfig, MAGIC.stream, MAGIC.streamReady, MAGIC.streamStatus,
+  MAGIC.clientConfig, MAGIC.stream, MAGIC.streamReady, MAGIC.streamStatus, MAGIC.codecSupport,
   MAGIC.clockSync, MAGIC.input, MAGIC.clipboard, MAGIC.cursorState, PAIRED_TEXT_MAGIC, REPLACEMENT_TEXT_MAGIC,
 ]);
 

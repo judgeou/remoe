@@ -12,7 +12,9 @@ export const MAGIC = Object.freeze({
   cursorState: 0x53525543,
   signal: 0x534d5257,
   av1: 0x31305641,
+  h265: 0x35363248,
   h264: 0x34363248,
+  codecSupport: 0x50534443,
 });
 
 export const SIGNAL_TYPE = Object.freeze({
@@ -112,9 +114,12 @@ export function encodeClientConfig({
   rateControl = 'cbr',
   quality = 28,
 } = {}, { version = PROTOCOL_VERSION, flags = 0x0f } = {}) {
-  const knownFlags = version === PROTOCOL_VERSION ? 0x3f : version === 12 ? 0x1ff : -1;
+  const knownFlags = version === PROTOCOL_VERSION ? 0x3f : version === 12 ? 0x1ff | CHANNEL_CODEC : -1;
+  const channelRequires = CODEC_SELECTION | 0x04; // low-latency video
   if (knownFlags < 0 || !Number.isInteger(flags) || flags < 0 || flags > knownFlags ||
-      (flags & ~knownFlags) !== 0) throw new RangeError('配置版本或能力位无效');
+      (flags & ~knownFlags) !== 0 || ((flags & CHANNEL_CODEC) && (flags & channelRequires) !== channelRequires)) {
+    throw new RangeError('配置版本或能力位无效');
+  }
   const fixedQuality = rateControl === 'fixed-quality';
   if (!Number.isInteger(fps) || fps < 1 || fps > 240 ||
       !Number.isFinite(bitrateMbps) || bitrateMbps < 1 || bitrateMbps > 1000 ||
@@ -159,13 +164,12 @@ export function decodeStreamHeader(value) {
     rateControl: view.getUint32(36, true),
     quality: view.getUint32(40, true),
   };
-  const codecValid = result.codec === MAGIC.av1 || result.codec === MAGIC.h264;
-  const profileValid = result.codec === MAGIC.av1
-    ? result.codecProfile === 0
-    : result.codecProfile > 0 && result.codecProfile <= 0xffffff;
+  const codecValid = [MAGIC.av1, MAGIC.h265, MAGIC.h264].includes(result.codec);
+  // Only the x264 build fills profile_level_id. Hardware streams carry the SPS in-band.
+  const profileValid = result.codec === MAGIC.h264 ? result.codecProfile <= 0xffffff : result.codecProfile === 0;
   const rateControlValid = result.rateControl === RATE_CONTROL.cbr
     ? result.bitrateBps >= 1_000_000 && result.quality === 0
-    : result.codec === MAGIC.av1 && result.rateControl === RATE_CONTROL.fixedQuality &&
+    : result.rateControl === RATE_CONTROL.fixedQuality &&
       result.bitrateBps >= 1_000_000 && result.quality >= 1 && result.quality <= 51;
   if (result.magic !== MAGIC.stream || result.version !== PROTOCOL_VERSION ||
       result.headerSize !== 44 || !codecValid || !profileValid || !rateControlValid ||
@@ -288,6 +292,36 @@ function inputFrame(type, flags, value1, value2, sequence) {
   view.setInt32(16, value2, true);
   view.setUint32(20, sequence >>> 0, true);
   return bytes;
+}
+
+// ReportVideoCodecs is a control message, never a generic input event.
+export const CODEC_SELECTION = 1 << 5;
+export const CHANNEL_CODEC = 1 << 11; // paired v12 only; never inferred from WebCodecs alone
+export const CODEC_BITS = Object.freeze({ [MAGIC.av1]: 1, [MAGIC.h265]: 2, [MAGIC.h264]: 4 });
+
+export function encodeVideoCodecs(mask, sequence) {
+  if (!Number.isInteger(mask) || mask < 1 || mask > 7) throw new RangeError('无效的视频编码能力');
+  return inputFrame(15, 0, mask, 0, sequence);
+}
+
+export function decodeCodecSupport(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const invalid = () => new Error('主机视频编码能力消息无效');
+  if (bytes.length < 16 || view.getUint32(0, true) !== MAGIC.codecSupport ||
+      view.getUint16(4, true) !== PROTOCOL_VERSION || view.getUint16(6, true) !== 16) throw invalid();
+  const count = view.getUint32(8, true);
+  const current = view.getUint32(12, true);
+  if (count < 1 || count > 3 || bytes.length !== 16 + count * 8) throw invalid();
+  let seen = 0, supported = 0;
+  for (let i = 16; i < bytes.length; i += 8) {
+    const bit = CODEC_BITS[view.getUint32(i, true)];
+    const flags = view.getUint32(i + 4, true);
+    if (!bit || (seen & bit) || (flags !== 0 && flags !== 1 && flags !== 3)) throw invalid();
+    seen |= bit;
+    if (flags & 1) supported |= bit;
+  }
+  if (!(supported & CODEC_BITS[current])) throw invalid();
+  return current;
 }
 
 // SetTelemetry (16) is a negotiated extension, never a generic keyboard/mouse event.
@@ -456,7 +490,15 @@ export function av1CodecString({ width, height, fpsNum, fpsDen = 1 }) {
   return `av01.0.${String(level).padStart(2, '0')}M.08`;
 }
 
-export function h264CodecString({ codecProfile }) {
+export function h264CodecString({ codecProfile, width, height, fpsNum, fpsDen = 1 }) {
+  if (codecProfile === 0 && width > 0 && height > 0 && fpsNum > 0) {
+    const blocks = Math.ceil(width / 16) * Math.ceil(height / 16);
+    const rate = blocks * fpsNum / fpsDen;
+    const level = [[8192, 245760, 40], [8704, 522240, 42], [22080, 589824, 50],
+      [36864, 983040, 51], [36864, 2073600, 52], [139264, 4177920, 60], [139264, 8355840, 61]]
+      .find(([size, hz]) => blocks <= size && rate <= hz)?.[2] ?? 62;
+    codecProfile = 0x640000 | level;
+  }
   if (!Number.isInteger(codecProfile) || codecProfile <= 0 || codecProfile > 0xffffff) {
     throw new RangeError('无效的 H.264 profile-level-id');
   }

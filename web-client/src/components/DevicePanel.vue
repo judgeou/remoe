@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { VIDEO_CODECS } from '../core/video-codecs.js';
+import VideoCodecHint from './VideoCodecHint.vue';
 import { ref } from 'vue';
 import { canSetHostConnectionPolicy, isConnectionPolicy, type ConnectionPolicy, type HostSummary, type PasskeySummary } from '../api';
 
@@ -23,6 +25,7 @@ const emit = defineEmits<{
 }>();
 
 const fps = defineModel<number>('fps', { required: true });
+const videoCodec = defineModel<keyof typeof VIDEO_CODECS>('videoCodec', { default: 'auto' });
 const bitrate = defineModel<number>('bitrate', { required: true });
 const rateControl = defineModel<'cbr' | 'fixed-quality'>('rateControl', { required: true });
 const quality = defineModel<number>('quality', { required: true });
@@ -111,12 +114,16 @@ function displayedConnectionPolicy(host: HostSummary) {
     <p v-else class="empty-state">还没有配对 Host。启动 remoe_host 后，把它打印的配对码填到下面。</p>
 
     <div class="settings dashboard-settings">
+      <label><span>视频编码</span><select v-model="videoCodec">
+        <option v-for="(name, key) in VIDEO_CODECS" :key="key" :value="key">{{ name }}</option>
+      </select></label>
       <label><span>FPS</span><input v-model.number="fps" type="number" min="1" max="240"></label>
       <label><span>码控</span><select v-model="rateControl"><option value="cbr">CBR</option><option value="fixed-quality">固定质量</option></select></label>
       <label v-if="rateControl === 'cbr'"><span>网络 Mbps</span><input v-model.number="bitrate" type="number" min="1" max="1000"></label>
       <label v-if="rateControl === 'fixed-quality'"><span>质量（小=好）</span><input v-model.number="quality" type="number" min="1" max="51"></label>
       <label><span>缩放 %</span><input v-model.number="scale" type="number" min="10" max="100"></label>
       <label><span>Opus kbps</span><input v-model.number="audioBitrate" type="number" min="6" max="510" step="1"></label>
+      <VideoCodecHint :preference="videoCodec" :fps="fps" />
     </div>
 
     <form class="pair-form" @submit.prevent="emit('pair', pairingCode, hostName)">

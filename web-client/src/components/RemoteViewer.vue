@@ -9,18 +9,18 @@ interface PerformanceStats {
   hostEncodeMs: number | null;
   bitrateMbps: number;
   dataRateKBps: number;
-  lostPackets: number;
-  droppedFrames: number;
-  endToEndMs: number;
-  captureToReceiveMs: number;
-  receiveToPresentMs: number;
-  jitterBufferMs: number;
-  jitterMinimumMs: number;
-  jitterTargetMs: number;
-  decodeMs: number;
-  processingMs: number;
-  decoderImplementation: string;
-  powerEfficientDecoder: boolean | null;
+  recoveryEvents: number;
+  streamLabel: string;
+  path: string;
+  rttMs: number | null;
+  endToEndMs: number | null;
+  captureToReceiveMs: number | null;
+  receiveToPresentMs: number | null;
+  decodeMs: number | null;
+}
+
+function duration(ms: number | null) {
+  return ms === null ? '—' : `${ms.toFixed(1)} ms`;
 }
 
 const props = defineProps<{
@@ -208,6 +208,8 @@ defineExpose({
         <button id="remote-stop" type="button" @click="emit('stop')">断开</button>
       </div>
       <dl v-if="showPerformance && !mobileToolbarHidden" class="performance-stats">
+        <div class="performance-decoder"><dt>视频编码</dt><dd>{{ performanceStats.streamLabel || '—' }}</dd></div>
+        <div class="performance-decoder"><dt>ICE 路径</dt><dd>{{ performanceStats.path || '—' }}</dd></div>
         <div><dt>解码 FPS</dt><dd>{{ performanceStats.fps.toFixed(1) }}</dd></div>
         <div><dt>请求上限</dt><dd>{{ performanceStats.requestedBitrateMbps.toFixed(1) }} Mbps</dd></div>
         <div><dt>Host 目标</dt><dd>{{ performanceStats.hostBitrateMbps === null
@@ -220,19 +222,12 @@ defineExpose({
             ? '即时发送' : `${performanceStats.pacingBitrateMbps.toFixed(1)} Mbps`) }}</dd></div>
         <div><dt>接收码率</dt><dd>{{ performanceStats.bitrateMbps.toFixed(1) }} Mbps</dd></div>
         <div><dt>实际网速</dt><dd>{{ performanceStats.dataRateKBps.toFixed(1) }} KB/s</dd></div>
-        <div><dt>端到端</dt><dd>{{ performanceStats.endToEndMs.toFixed(1) }} ms</dd></div>
-        <div><dt>捕获到接收</dt><dd>{{ performanceStats.captureToReceiveMs.toFixed(1) }} ms</dd></div>
-        <div><dt>接收到呈现</dt><dd>{{ performanceStats.receiveToPresentMs.toFixed(1) }} ms</dd></div>
-        <div><dt>抖动缓冲</dt><dd>{{ performanceStats.jitterBufferMs.toFixed(1) }} ms</dd></div>
-        <div><dt>缓冲目标</dt><dd>{{ performanceStats.jitterTargetMs.toFixed(1) }} ms</dd></div>
-        <div><dt>缓冲下限</dt><dd>{{ performanceStats.jitterMinimumMs.toFixed(1) }} ms</dd></div>
-        <div><dt>解码耗时</dt><dd>{{ performanceStats.decodeMs.toFixed(1) }} ms</dd></div>
-        <div><dt>接收到解码</dt><dd>{{ performanceStats.processingMs.toFixed(1) }} ms</dd></div>
-        <div><dt>本周期丢包</dt><dd>{{ performanceStats.lostPackets }}</dd></div>
-        <div><dt>本周期掉帧</dt><dd>{{ performanceStats.droppedFrames }}</dd></div>
-        <div><dt>节能解码</dt><dd>{{ performanceStats.powerEfficientDecoder === null
-          ? '未知' : (performanceStats.powerEfficientDecoder ? '是' : '否') }}</dd></div>
-        <div class="performance-decoder"><dt>解码器</dt><dd>{{ performanceStats.decoderImplementation || '未知' }}</dd></div>
+        <div><dt>ICE RTT</dt><dd>{{ duration(performanceStats.rttMs) }}</dd></div>
+        <div><dt>端到端</dt><dd>{{ duration(performanceStats.endToEndMs) }}</dd></div>
+        <div><dt>捕获到接收</dt><dd>{{ duration(performanceStats.captureToReceiveMs) }}</dd></div>
+        <div><dt>接收到呈现</dt><dd>{{ duration(performanceStats.receiveToPresentMs) }}</dd></div>
+        <div><dt>解码耗时</dt><dd>{{ duration(performanceStats.decodeMs) }}</dd></div>
+        <div><dt>本周期恢复</dt><dd>{{ performanceStats.recoveryEvents }}</dd></div>
       </dl>
       <slot v-if="!mobileToolbarHidden" name="audio" />
       <slot v-if="!mobileToolbarHidden" name="files" />

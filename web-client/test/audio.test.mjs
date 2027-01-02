@@ -58,7 +58,7 @@ test.each([
   let socket, peer;
   vi.stubGlobal('document', document);
   vi.stubGlobal('isSecureContext', true);
-  vi.stubGlobal('VideoDecoder', class {});
+  vi.stubGlobal('VideoDecoder', class { static async isConfigSupported() { return { supported: true }; } });
   vi.stubGlobal('MediaStream', class { constructor(tracks) { this.tracks = tracks; } });
   vi.stubGlobal('WebSocket', class {
     static OPEN = 1;
@@ -68,7 +68,7 @@ test.each([
     close() {}
   });
   vi.stubGlobal('RTCRtpReceiver', { getCapabilities: (kind) => ({
-    codecs: kind === 'audio' && supported ? [{ mimeType: 'audio/opus' }] : [],
+    codecs: kind === 'video' ? [{ mimeType: 'video/H264' }] : supported ? [{ mimeType: 'audio/opus' }] : [],
   }) });
   vi.stubGlobal('RTCPeerConnection', class {
     constructor() { peer = this; this.addTransceiver = vi.fn(this.addTransceiver); }

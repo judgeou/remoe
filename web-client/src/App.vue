@@ -34,6 +34,7 @@ import { LatestFrameRenderer } from './core/latest-frame-renderer.js';
 import { cursorViewportPosition, fitVideoSize, shouldOverlayHostCursor } from './core/layout.js';
 import { RemoeBrowserClient, parseInvite } from './core/remoe-client.js';
 import { DEFAULT_OPUS_BITRATE_KBPS, validateOpusBitrate } from './core/opus-sdp.js';
+import { VIDEO_CODECS } from './core/video-codecs.js';
 
 interface StreamDescription {
   width: number;
@@ -42,7 +43,7 @@ interface StreamDescription {
   bitrateBps: number;
   rateControl: number;
   quality: number;
-  codec: string;
+  streamLabel: string;
 }
 
 interface CursorPosition {
@@ -69,21 +70,18 @@ interface PerformanceStats {
   hostEncodeMs: number | null;
   bitrateMbps: number;
   dataRateKBps: number;
-  lostPackets: number;
-  droppedFrames: number;
-  endToEndMs: number;
-  captureToReceiveMs: number;
-  receiveToPresentMs: number;
-  jitterBufferMs: number;
-  jitterMinimumMs: number;
-  jitterTargetMs: number;
-  decodeMs: number;
-  processingMs: number;
-  decoderImplementation: string;
-  powerEfficientDecoder: boolean | null;
+  recoveryEvents: number;
+  streamLabel: string;
+  path: string;
+  rttMs: number | null;
+  endToEndMs: number | null;
+  captureToReceiveMs: number | null;
+  receiveToPresentMs: number | null;
+  decodeMs: number | null;
 }
 
 interface RemoteWindowPayload {
+  videoCodec?: keyof typeof VIDEO_CODECS;
   invite: string;
   fps: number;
   bitrate: number;
@@ -128,6 +126,7 @@ const nativeClientName = ref('remoe Windows client');
 const invite = ref('');
 const fps = ref(60);
 const bitrate = ref(20);
+const videoCodec = ref<keyof typeof VIDEO_CODECS>('auto');
 const audioBitrate = ref(DEFAULT_OPUS_BITRATE_KBPS);
 const rateControl = ref<'cbr' | 'fixed-quality'>('cbr');
 const quality = ref(28);
@@ -166,18 +165,14 @@ const performanceStats = reactive<PerformanceStats>({
   hostEncodeMs: null,
   bitrateMbps: 0,
   dataRateKBps: 0,
-  lostPackets: 0,
-  droppedFrames: 0,
-  endToEndMs: 0,
-  captureToReceiveMs: 0,
-  receiveToPresentMs: 0,
-  jitterBufferMs: 0,
-  jitterMinimumMs: 0,
-  jitterTargetMs: 0,
-  decodeMs: 0,
-  processingMs: 0,
-  decoderImplementation: '',
-  powerEfficientDecoder: null,
+  recoveryEvents: 0,
+  streamLabel: '',
+  path: '',
+  rttMs: null,
+  endToEndMs: null,
+  captureToReceiveMs: null,
+  receiveToPresentMs: null,
+  decodeMs: null,
 });
 const touchMode = ref<'trackpad' | 'direct'>('trackpad');
 const activeModifiers = ref<string[]>([]);
@@ -189,6 +184,8 @@ let performanceVisible = false;
 function setPerformanceVisible(visible: boolean) {
   performanceVisible = visible;
   performanceStats.hostEncodeMs = null;
+  performanceStats.path = '';
+  performanceStats.rttMs = null;
   client.value?.setPerformanceVisible(visible);
 }
 let inputController: RemoteInputController | null = null;
@@ -250,6 +247,7 @@ function remoteWindowPayload(inviteUrl: string, receiveAudio: boolean, audioBitr
     invite: inviteUrl,
     fps: fps.value,
     bitrate: bitrate.value,
+    videoCodec: videoCodec.value,
     rateControl: rateControl.value,
     quality: quality.value,
     scale: scale.value,
@@ -278,6 +276,7 @@ function readRemoteWindowPayload(): RemoteWindowPayload {
   const payload = JSON.parse(serialized) as Partial<RemoteWindowPayload>;
   if (typeof payload.invite !== 'string' || typeof payload.fps !== 'number' ||
       typeof payload.bitrate !== 'number' ||
+      (payload.videoCodec !== undefined && (typeof payload.videoCodec !== 'string' || !Object.hasOwn(VIDEO_CODECS, payload.videoCodec))) ||
       (payload.rateControl !== 'cbr' && payload.rateControl !== 'fixed-quality') ||
       typeof payload.quality !== 'number' || typeof payload.scale !== 'number') {
     throw new Error('远程窗口的连接信息无效，请从设备列表重新连接');
@@ -486,18 +485,14 @@ function leaveRemoteMode() {
     hostEncodeMs: null,
     bitrateMbps: 0,
     dataRateKBps: 0,
-    lostPackets: 0,
-    droppedFrames: 0,
-    endToEndMs: 0,
-    captureToReceiveMs: 0,
-    receiveToPresentMs: 0,
-    jitterBufferMs: 0,
-    jitterMinimumMs: 0,
-    jitterTargetMs: 0,
-    decodeMs: 0,
-    processingMs: 0,
-    decoderImplementation: '',
-    powerEfficientDecoder: null,
+    recoveryEvents: 0,
+    streamLabel: '',
+    path: '',
+    rttMs: null,
+    endToEndMs: null,
+    captureToReceiveMs: null,
+    receiveToPresentMs: null,
+    decodeMs: null,
   });
   document.body.classList.remove('touch-control-active');
   releaseMobileDisplayFeatures();
@@ -693,6 +688,7 @@ async function connect(inviteOverride?: string, receiveAudio = false, audioBitra
     const nextClient = new RemoeBrowserClient(parsedInvite, {
       fps: fps.value,
       bitrateMbps: bitrate.value,
+      videoCodec: videoCodec.value,
       rateControl: rateControl.value,
       quality: quality.value,
       scalePercent: scale.value,
@@ -721,11 +717,12 @@ async function connect(inviteOverride?: string, receiveAudio = false, audioBitra
         );
         clipboardSynchronizer.start();
         performanceStats.requestedBitrateMbps = stream.bitrateBps / 1_000_000;
+        performanceStats.streamLabel = stream.streamLabel;
         const rate = stream.rateControl === 1
           ? `固定质量 ${stream.quality}`
           : `${(stream.bitrateBps / 1_000_000).toFixed(1)} Mbps CBR`;
         details.value = `${stream.width}×${stream.height} · ${stream.fpsNum} fps · ` +
-          `${rate} · ${stream.codec}`;
+          `${rate} · ${stream.streamLabel}`;
       },
       onStreamStatus: (streamStatus: {
         mediaBitrateBps: number; pacingBitrateBps: number; encodeTimeUs?: number;
@@ -764,7 +761,10 @@ async function connect(inviteOverride?: string, receiveAudio = false, audioBitra
         });
         // setStatus('画面已连接 · 可直接点击，或从工具栏接管键鼠');
       },
-      onStats: (stats: PerformanceStats) => Object.assign(performanceStats, stats),
+      onPath: (path: Pick<PerformanceStats, 'path' | 'rttMs'>) => {
+        if (client.value === nextClient && performanceVisible) Object.assign(performanceStats, path);
+      },
+      onStats: (stats: Partial<PerformanceStats>) => Object.assign(performanceStats, stats),
       onFrameTiming: (timing: Pick<PerformanceStats,
         'endToEndMs' | 'captureToReceiveMs' | 'receiveToPresentMs'>) =>
         Object.assign(performanceStats, timing),
@@ -1035,6 +1035,7 @@ onMounted(() => {
       const payload = readRemoteWindowPayload();
       fps.value = payload.fps;
       bitrate.value = payload.bitrate;
+      videoCodec.value = payload.videoCodec ?? 'auto';
       rateControl.value = payload.rateControl;
       quality.value = payload.quality;
       scale.value = payload.scale;
@@ -1085,6 +1086,7 @@ onBeforeUnmount(() => {
       <details class="legacy-connect">
         <summary>使用临时邀请 URL</summary>
         <ConnectPanel
+          v-model:video-codec="videoCodec"
           v-model:invite="invite"
           v-model:fps="fps"
           v-model:bitrate="bitrate"
@@ -1123,6 +1125,7 @@ onBeforeUnmount(() => {
         </div>
       </aside>
       <DevicePanel
+        v-model:video-codec="videoCodec"
         v-model:fps="fps"
         v-model:bitrate="bitrate"
         v-model:audio-bitrate="audioBitrate"

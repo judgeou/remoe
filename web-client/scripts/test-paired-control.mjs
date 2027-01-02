@@ -104,7 +104,7 @@ async function mockBrowser(t, sdp, events) {
     static instance;
     channels = new Map();
     constructor() { Peer.instance = this; }
-    addTransceiver() { return {}; }
+    addTransceiver() { return { setCodecPreferences() {} }; }
     createDataChannel(label) {
       const c = new Channel();
       this.channels.set(label, c);
@@ -121,7 +121,9 @@ async function mockBrowser(t, sdp, events) {
     close() {}
   }
   const restore = new Map();
-  for (const [k, value] of Object.entries({ WebSocket: Socket, RTCPeerConnection: Peer, VideoDecoder: Decoder, isSecureContext: true })) {
+  const receiver = { getCapabilities: () => ({ codecs: [{ mimeType: 'video/AV1' }] }) };
+  for (const [k, value] of Object.entries({ WebSocket: Socket, RTCPeerConnection: Peer, RTCRtpReceiver: receiver,
+    VideoDecoder: Decoder, isSecureContext: true })) {
     restore.set(k, Object.getOwnPropertyDescriptor(globalThis, k));
     Object.defineProperty(globalThis, k, { configurable: true, value });
   }
@@ -147,7 +149,7 @@ async function mockBrowser(t, sdp, events) {
   assert.equal(control.sent.length, 0); // SDP promise has not selected a version.
   ws.signal(SIGNAL_TYPE.description, sdp, 'answer');
   await tick();
-  assert.equal(control.sent.length, 1);
+  assert.equal(control.sent.length, pairedAnswerCapabilities('answer', sdp).version === 12 ? 2 : 1);
   assert.ok(ws.sent.every((packet) => version(packet) === 11));
   assert.equal(new SignalFrameBuffer().push(ws.sent[0])[0].metadata, 'offer');
   return { session, control };
@@ -172,13 +174,17 @@ test('模拟 Web v12 握手：配置锁定、兼容控制、文本、FCLP 下载
   });
   await assert.rejects(session.sendFile(testFile()), /尚未启用/);
   assert.equal(version(control.sent[0]), 12);
-  assert.equal(wire(control.sent[0]).getUint32(24, true), 0xcf);
+  assert.equal(wire(control.sent[0]).getUint32(24, true), 0xef);
+  assert.equal(wire(control.sent[1]).getUint16(8, true), 15);
+  assert.equal(wire(control.sent[1]).getUint32(12, true), 1);
+  control.consume(new Uint8Array(new Uint32Array([MAGIC.codecSupport, 12 | (16 << 16), 3, MAGIC.av1,
+    MAGIC.av1, 3, MAGIC.h265, 1, MAGIC.h264, 1]).buffer));
   assert.equal(session.sendTextCommit('早于 StreamReady'), false);
   control.consume(mockStream(12));
   await tick();
   assert.deepEqual(caps, [{ text: true, file: true }]);
-  assert.equal(wire(control.sent[1]).getUint32(0, true), MAGIC.streamReady);
-  assert.equal(wire(control.sent[2]).getUint32(0, true), MAGIC.clockSync);
+  assert.equal(wire(control.sent[2]).getUint32(0, true), MAGIC.streamReady);
+  assert.equal(wire(control.sent[3]).getUint32(0, true), MAGIC.clockSync);
   assert.equal(session.sendInput({ type: 1, value1: 24 }), true);
   assert.equal(session.sendClipboardText('本地'), true);
   assert.equal(session.sendTextCommit('远端😀'), true);
@@ -299,7 +305,7 @@ test('模拟 Web v12 无唯一 file 标记：纯文本可用，双向文件仍�
     onFileProgress: () => assert.fail('无文件位的会话不可出现文件回调'),
   });
   assert.equal(version(control.sent[0]), 12);
-  assert.equal(wire(control.sent[0]).getUint32(24, true), 0x4f);
+  assert.equal(wire(control.sent[0]).getUint32(24, true), 0x6f);
   control.consume(mockStream(12));
   await tick();
   assert.deepEqual(caps, [{ text: true, file: false }]);
