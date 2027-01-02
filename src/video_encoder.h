@@ -192,6 +192,20 @@ std::unique_ptr<VideoEncoder> create_nvenc_encoder(
     protocol::VideoRateControl rate_control = protocol::VideoRateControl::Cbr,
     std::uint32_t quality = 28);
 
+// No extra NVENC session is opened for legacy peers.
+std::uint32_t nvenc_hdr10_mask(ID3D11Device* device, std::uint32_t width, std::uint32_t height) noexcept;
+
+/**
+ * NVIDIA NVENC HDR10 encoder for AV1 or HEVC. Its D3D11 input texture is P010
+ * (BT.2020 non-constant-luminance, ST 2084/PQ, limited range). Throws if the
+ * requested HDR10 session cannot be initialized; the caller owns SDR fallback.
+ */
+std::unique_ptr<VideoEncoder> create_nvenc_hdr10_encoder(
+    VideoCodec codec, ID3D11Device* device, std::uint32_t width, std::uint32_t height,
+    std::uint32_t fps, std::uint32_t bitrate_bps,
+    protocol::VideoRateControl rate_control = protocol::VideoRateControl::Cbr,
+    std::uint32_t quality = 28);
+
 /**
  * Which codecs **this machine's NVENC** can actually encode, in preference order
  * (AV1 → H265 → H264).

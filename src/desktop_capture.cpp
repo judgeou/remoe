@@ -1,9 +1,12 @@
 #include "desktop_capture.h"
 
+#include "desktop_hdr.h"
+#include "desktop_hdr_wgc.h"
 #include "display_enum.h"
 
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +22,58 @@ void check_hr(HRESULT hr, const char* operation) {
                                      return std::string(text);
                                  }(hr));
     }
+}
+
+// DisplayConfig reports the SDR reference white of the active target as a
+// multiple of 80 nits in thousandths. Match the selected GDI source name,
+// never the primary monitor or the output index of a different API.
+std::optional<float> query_inverse_sdr_white(const std::wstring& name) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        UINT32 path_count = 0, mode_count = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS)
+            return std::nullopt;
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+        const LONG queried = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
+                                               &mode_count, modes.data(), nullptr);
+        if (queried == ERROR_INSUFFICIENT_BUFFER) continue;
+        if (queried != ERROR_SUCCESS) return std::nullopt;
+        ULONG white = 0;
+        for (UINT32 i = 0; i < path_count; ++i) {
+            const auto& path = paths[i];
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+            source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                             path.sourceInfo.adapterId, path.sourceInfo.id};
+            if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+                name != source.viewGdiDeviceName) continue;
+            DISPLAYCONFIG_SDR_WHITE_LEVEL level{};
+            level.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(level),
+                            path.targetInfo.adapterId, path.targetInfo.id};
+            // If cloned targets disagree, do not pick an arbitrary panel.
+            if (DisplayConfigGetDeviceInfo(&level.header) != ERROR_SUCCESS ||
+                level.SDRWhiteLevel < 1000 || (white && white != level.SDRWhiteLevel)) {
+                return std::nullopt;
+            }
+            white = level.SDRWhiteLevel;
+        }
+        if (white) return 1000.0f / static_cast<float>(white);
+        break;
+    }
+    return std::nullopt;
+}
+
+HRESULT check_conversion_destination(ID3D11Device* device, ID3D11Texture2D* texture,
+                                     const D3D11_TEXTURE2D_DESC& desc, UINT width, UINT height) {
+    const bool p010 = desc.Format == DXGI_FORMAT_P010;
+    if (!width || !height || desc.Width < width || desc.Height < height ||
+        desc.Usage != D3D11_USAGE_DEFAULT || desc.ArraySize != 1 || desc.MipLevels != 1 ||
+        desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0 ||
+        (p010 && (desc.Width != width || desc.Height != height || ((width | height) & 1)))) {
+        return E_INVALIDARG;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device> owner;
+    texture->GetDevice(&owner);
+    return owner.Get() == device ? S_OK : E_INVALIDARG;
 }
 
 } // namespace
@@ -59,10 +114,7 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_TARGET {
 }
 )";
 
-using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID source, SIZE_T source_size, LPCSTR source_name,
-                                      const D3D_SHADER_MACRO* defines, ID3DInclude* include,
-                                      LPCSTR entry_point, LPCSTR target, UINT flags1, UINT flags2,
-                                      ID3DBlob** code, ID3DBlob** errors);
+using D3DCompileFn = desktop_hdr::CompileFn;
 
 // ★ 运行期解析，**不链任何新库、不动 CMakeLists**。d3dcompiler_47 是 Windows 10 自带的；
 //   46/43 是给更老的系统留的后路。项目已有同族先例：display_enum.cpp 动态解析 user32 的
@@ -129,6 +181,30 @@ DesktopCapture::DesktopCapture(std::uint32_t output_index) : output_index_(outpu
     create_duplication();
 }
 
+DesktopCapture::~DesktopCapture() = default;
+
+HRESULT DesktopCapture::check_hdr10_output() const noexcept {
+    if (!output_ || !factory_) return E_FAIL;
+    // A stale DXGI factory can report the previous mode after a topology or
+    // Advanced Color change. Do not label such an output as HDR10.
+    if (!factory_->IsCurrent()) return DXGI_ERROR_ACCESS_LOST;
+    Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+    const HRESULT queried = output_.As(&output6);
+    if (FAILED(queried)) return queried;
+    DXGI_OUTPUT_DESC1 desc{};
+    const HRESULT described = output6->GetDesc1(&desc);
+    if (FAILED(described)) return described;
+    return desktop_hdr::is_hdr10_output(desc) ? S_OK : DXGI_ERROR_UNSUPPORTED;
+}
+
+DesktopCapture::ColorInfo DesktopCapture::color_info() const noexcept {
+    return {source_format_, hdr_ && hdr_->has_snapshot(), white_known_, inverse_sdr_white_};
+}
+
+bool DesktopCapture::hdr10_output() const noexcept {
+    return SUCCEEDED(check_hdr10_output());
+}
+
 void DesktopCapture::use_device(ID3D11Device* device) {
     if (!device) throw std::runtime_error("cannot capture with a null D3D11 device");
     if (device == device_.Get()) return;
@@ -146,7 +222,8 @@ void DesktopCapture::use_device(ID3D11Device* device) {
         throw std::runtime_error("encoder D3D11 device belongs to a different display adapter");
     }
 
-    duplication_.Reset();
+    release_output();
+    hdr_.reset();
     video_processor_.Reset();
     video_enumerator_.Reset();
     video_context_.Reset();
@@ -186,22 +263,65 @@ void DesktopCapture::use_device(ID3D11Device* device) {
 }
 
 void DesktopCapture::create_duplication() {
-    check_hr(try_create_duplication(), "IDXGIOutput1::DuplicateOutput");
+    const HRESULT hr = try_create_duplication();
+    check_hr(hr, extended_duplication_ || std::strcmp(duplication_stage_, "DuplicateOutput1") == 0
+                     ? "IDXGIOutput5::DuplicateOutput1" : "IDXGIOutput1::DuplicateOutput");
 }
 
-HRESULT DesktopCapture::try_create_duplication() {
-    duplication_.Reset();
+HRESULT DesktopCapture::try_create_duplication(bool request_hdr) {
+    release_output();
+    duplication_stage_ = "DuplicateOutput";
+    extended_duplication_failure_ = S_OK;
     if (!output_) return E_FAIL;
+    // Keep the existing capture API for SDR and legacy peers. Only an actual
+    // negotiated P010 acquisition may request a new FP16 duplication.
+    if (request_hdr && hdr10_output()) {
+        Microsoft::WRL::ComPtr<IDXGIOutput5> output5;
+        HRESULT hr = output_.As(&output5);
+        if (SUCCEEDED(hr)) {
+            const DXGI_FORMAT formats[]{desktop_hdr::kScRgb, DXGI_FORMAT_B8G8R8A8_UNORM};
+            hr = output5->DuplicateOutput1(device_.Get(), 0, 2, formats, &duplication_);
+        }
+        if (SUCCEEDED(hr)) {
+            extended_duplication_ = true;
+            recovered_ = true;
+            return hr;
+        }
+        // Older or format-limited drivers can still do legacy SDR capture.
+        // Keep the real reason for an HDR request; do not hide access loss,
+        // permission or other transient errors behind a second duplication call.
+        if (hr != E_NOINTERFACE && hr != E_NOTIMPL && hr != E_INVALIDARG &&
+            hr != DXGI_ERROR_UNSUPPORTED) {
+            duplication_stage_ = "DuplicateOutput1";
+            return hr;
+        }
+        extended_duplication_failure_ = hr;
+        duplication_.Reset();
+    }
     const HRESULT hr = output_->DuplicateOutput(device_.Get(), &duplication_);
     if (SUCCEEDED(hr)) recovered_ = true;
     return hr;
 }
 
+void DesktopCapture::end_hdr_capture() noexcept {
+    if (monitor_capture_ || extended_duplication_) release_output();
+    else request_replay();
+}
+
 void DesktopCapture::release_output() noexcept {
+    monitor_capture_.reset();
     // Only the duplication is exclusive; the D3D11 device and the output belong
     // to this process either way, and acquire() re-creates the duplication on
     // demand. See the header for why the loop needs this before a rebuild.
     duplication_.Reset();
+    extended_duplication_ = false;
+    source_format_ = DXGI_FORMAT_UNKNOWN;
+    white_known_ = false;
+    if (hdr_) hdr_->forget();
+    hdr_pointer_ = {};
+    next_white_refresh_ = {};
+    inverse_sdr_white_ = 1.0f;
+    replay_requested_ = false;
 }
 
 void DesktopCapture::refresh_geometry() {
@@ -227,6 +347,8 @@ void DesktopCapture::refresh_geometry() {
     if (!current_display_geometry(device_name_, left, top, width, height)) return;
     if (width == width_ && height == height_ && left == left_ && top == top_) return;
 
+    if (hdr_) hdr_->forget();
+    hdr_pointer_ = {};
     left_ = left;
     top_ = top;
     width_ = width;
@@ -242,7 +364,12 @@ public:
         : duplication_(duplication) {}
     DuplicationFrameRelease(const DuplicationFrameRelease&) = delete;
     DuplicationFrameRelease& operator=(const DuplicationFrameRelease&) = delete;
-    ~DuplicationFrameRelease() { duplication_->ReleaseFrame(); }
+    ~DuplicationFrameRelease() { if (duplication_) duplication_->ReleaseFrame(); }
+
+    HRESULT release() noexcept {
+        const auto held = std::move(duplication_);
+        return held->ReleaseFrame();
+    }
 
 private:
     // The failed resource query can reset the capture owner before unwinding.
@@ -255,7 +382,16 @@ bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content
                              std::uint32_t content_height,
                              std::chrono::milliseconds timeout, bool& no_frame) {
     refresh_geometry();
+    last_fault_ = {};
     no_frame = false;
+    if (!destination) {
+        last_fault_ = {"CaptureDestination", E_POINTER};
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC dest{};
+    destination->GetDesc(&dest);
+    const bool p010 = dest.Format == DXGI_FORMAT_P010;
+    if (!p010 && monitor_capture_) end_hdr_capture();
     if (!duplication_) {
         const HRESULT recreate = try_create_duplication();
         if (FAILED(recreate)) {
@@ -271,14 +407,95 @@ bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content
             //
             // no_frame stays false: this IS a failure, and the loop's retry and
             // rebuild logic is exactly what a broken duplication needs.
+            last_fault_ = {duplication_stage_, recreate};
+            return false;
+        }
+    }
+
+    if (p010) {
+        const HRESULT output_status = check_hdr10_output();
+        if (FAILED(output_status)) {
+            last_fault_ = {"HDR10Output", output_status};
+            return false;
+        }
+        const bool has_real_fp16 = hdr_ && hdr_->has_snapshot();
+        if (!has_real_fp16 && !extended_duplication_ && SUCCEEDED(extended_duplication_failure_)) {
+            // This capture may have been created before HDR was enabled. Do
+            // not try to tag an existing legacy BGRA duplication as HDR10.
+            const HRESULT recreate = try_create_duplication(true);
+            if (FAILED(recreate)) {
+                last_fault_ = {duplication_stage_, recreate};
+                return false;
+            }
+        }
+        if (!has_real_fp16 && !extended_duplication_ && !monitor_capture_) {
+            // Some drivers expose FP16 only on pointer-only notifications, but
+            // return BGRA8 for every desktop update. Never relabel those as PQ.
+            DXGI_OUTPUT_DESC target{};
+            const auto described = output_->GetDesc(&target);
+            if (FAILED(described) || !target.Monitor) {
+                last_fault_ = {"HDR10Monitor", FAILED(described) ? described : E_FAIL};
+                return false;
+            }
+            try {
+                monitor_capture_ = std::make_unique<desktop_hdr::MonitorCapture>(
+                    device_.Get(), target.Monitor, width_, height_);
+            } catch (const winrt::hresult_error& error) {
+                last_fault_ = {"HDR10MonitorStart", error.code()};
+                return false;
+            }
+        }
+        const HRESULT layout = check_conversion_destination(device_.Get(), destination, dest,
+                                                            content_width, content_height);
+        if (FAILED(layout)) {
+            last_fault_ = {"HDR10Destination", layout};
+            return false;
+        }
+        if (!hdr_) hdr_ = std::make_unique<desktop_hdr::Pipeline>();
+        // Check the driver supports both P010 views even before the first
+        // desktop update, so unsupported hardware fails on a static desktop too.
+        const auto ready = hdr_->prepare(device_.Get(), load_d3dcompile(), true, dest.Width, dest.Height);
+        if (FAILED(ready.hr)) {
+            last_fault_ = {ready.stage, ready.hr};
+            return false;
+        }
+    }
+
+    if (p010 && monitor_capture_) {
+        try {
+            desktop_hdr::Status saved{};
+            const bool frame = monitor_capture_->next(timeout, [&](ID3D11Texture2D* texture) {
+                D3D11_TEXTURE2D_DESC source{};
+                texture->GetDesc(&source);
+                source_format_ = source.Format;
+                saved = hdr_->remember(device_.Get(), context_.Get(), texture, source);
+            });
+            if (!frame) {
+                no_frame = true;
+                return false;
+            }
+            if (FAILED(saved.hr)) {
+                last_fault_ = {saved.stage, saved.hr};
+                return false;
+            }
+            replay_requested_ = false;
+            return convert_sc_rgb(destination, dest, content_width, content_height);
+        } catch (const winrt::hresult_error& error) {
+            last_fault_ = {"HDR10MonitorFrame", error.code()};
             return false;
         }
     }
 
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     Microsoft::WRL::ComPtr<IDXGIResource> resource;
-    HRESULT hr = duplication_->AcquireNextFrame(static_cast<UINT>(timeout.count()), &frame_info, &resource);
+    const bool can_replay = replay_requested_ && hdr_ && hdr_->has_snapshot();
+    const UINT wait = can_replay ? 0 : static_cast<UINT>(timeout.count());
+    const HRESULT hr = duplication_->AcquireNextFrame(wait, &frame_info, &resource);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (can_replay) {
+            replay_requested_ = false;
+            return convert_sc_rgb(destination, dest, content_width, content_height);
+        }
         // ★★ The desktop did not change within the timeout. Nothing is wrong:
         // the duplication is alive, the output exists, and there is simply no
         // new image - which is what an idle screen looks like to DXGI. Report it
@@ -292,30 +509,99 @@ bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content
         // mean "reset duplication and try again next frame". A UAC prompt
         // switches the visible input desktop to Winsta0\Winlogon; an ordinary
         // user process resumes once Windows returns to Default.
-        duplication_.Reset();
+        release_output();
+        last_fault_ = {"AcquireNextFrame", hr};
         return false;
     }
 
     DuplicationFrameRelease guard{duplication_};
+    const bool ready = process_frame(destination, dest, resource.Get(), frame_info,
+                                     content_width, content_height, no_frame);
+    resource.Reset();
+    const HRESULT released = guard.release();
+    if (FAILED(released)) {
+        release_output();
+        if (ready || no_frame || !last_fault_.stage) last_fault_ = {"ReleaseFrame", released};
+        no_frame = false;
+        return false;
+    }
+    return ready;
+}
+
+bool DesktopCapture::process_frame(ID3D11Texture2D* destination, const D3D11_TEXTURE2D_DESC& dest,
+                                   IDXGIResource* resource, const DXGI_OUTDUPL_FRAME_INFO& frame,
+                                   std::uint32_t content_width, std::uint32_t content_height,
+                                   bool& no_frame) {
+    const bool p010 = dest.Format == DXGI_FORMAT_P010;
+    const bool desktop_updated = frame.LastPresentTime.QuadPart != 0;
+    const bool pointer_updated = frame.LastMouseUpdateTime.QuadPart != 0;
+    const bool has_snapshot = hdr_ && hdr_->has_snapshot();
+    const bool sdr_cursor = cursor_compositing_enabled_ && !p010;
+    const bool use_hdr_frame_contract = extended_duplication_ || p010 || has_snapshot ||
+        (!desktop_updated && hdr10_output());
+    const auto remember_pointer = [&] {
+        if (pointer_updated) hdr_pointer_ = frame.PointerPosition;
+        if (sdr_cursor) update_acquired_cursor_shape(frame);
+    };
+    const auto hdr_frame_use = desktop_hdr::select_frame(desktop_updated, replay_requested_,
+        sdr_cursor && (pointer_updated || frame.PointerShapeBufferSize != 0), has_snapshot);
+    if (use_hdr_frame_contract && hdr_frame_use != desktop_hdr::FrameUse::fresh) {
+        remember_pointer();
+        if (hdr_frame_use == desktop_hdr::FrameUse::replay) {
+            replay_requested_ = false;
+            return convert_sc_rgb(destination, dest, content_width, content_height);
+        }
+        // Do not inspect or copy the driver resource on pointer-only frames,
+        // especially before the first real image after a mode/output change.
+        no_frame = true;
+        return false;
+    }
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> source;
-    if (FAILED(resource.As(&source))) {
-        duplication_.Reset();
+    const HRESULT texture_hr = resource ? resource->QueryInterface(IID_PPV_ARGS(&source)) : E_POINTER;
+    if (FAILED(texture_hr)) {
+        last_fault_ = {"QueryTexture", texture_hr};
+        release_output();
         return false;
     }
     D3D11_TEXTURE2D_DESC source_description{};
-    D3D11_TEXTURE2D_DESC destination_description{};
     source->GetDesc(&source_description);
-    destination->GetDesc(&destination_description);
+    source_format_ = source_description.Format;
+    replay_requested_ = false;
+    if (source_description.Format == desktop_hdr::kScRgb) {
+        remember_pointer();
+        if (!desktop_updated) {
+            no_frame = true;
+            return false;
+        }
+        if (!hdr_) hdr_ = std::make_unique<desktop_hdr::Pipeline>();
+        const auto saved = hdr_->remember(device_.Get(), context_.Get(), source.Get(), source_description);
+        if (FAILED(saved.hr)) {
+            last_fault_ = {saved.stage, saved.hr};
+            return false;
+        }
+        return convert_sc_rgb(destination, dest, content_width, content_height);
+    }
+    if (hdr_) hdr_->forget();
+    if (p010) {
+        last_fault_ = {"HDR10SourceFormat", DXGI_ERROR_UNSUPPORTED};
+        return false;
+    }
+
+    // Preserve the legacy 8-bit copy and video-processor paths.
     if (source_description.Width == content_width &&
         source_description.Height == content_height &&
-        destination_description.Width == content_width &&
-        destination_description.Height == content_height &&
-        source_description.Format == destination_description.Format) {
+        dest.Width == content_width && dest.Height == content_height &&
+        source_description.Format == dest.Format) {
         context_->CopyResource(destination, source.Get());
+        const HRESULT removed = device_->GetDeviceRemovedReason();
+        if (FAILED(removed)) {
+            last_fault_ = {"CopyResource", removed};
+            return false;
+        }
     } else if (!scale_texture(source.Get(), destination, source_description.Width,
                               source_description.Height, content_width, content_height,
-                              source_description.Format, destination_description.Format)) {
+                              source_description.Format, dest.Format)) {
         // The video processor failed to rescale this frame. Drop the cached
         // processor so the next attempt rebuilds it (this is what a resolution
         // change produces: the cached input/output size no longer matches), and
@@ -339,10 +625,69 @@ bool DesktopCapture::acquire(ID3D11Texture2D* destination, std::uint32_t content
     //
     // ★ 只在客户端明确要求时才走（见 set_cursor_compositing_enabled）：默认配置下
     //   这条路径一次都不执行，连管线都不建。
-    if (cursor_compositing_enabled_) {
-        composite_cursor(destination, frame_info, content_width, content_height);
+    if (cursor_compositing_enabled_ && frame.PointerPosition.Visible) {
+        if (ensure_cursor_pipeline()) update_acquired_cursor_shape(frame);
+        composite_cursor(context_.Get(), destination, frame.PointerPosition, content_width, content_height);
     }
     return true;
+}
+
+bool DesktopCapture::convert_sc_rgb(ID3D11Texture2D* destination, const D3D11_TEXTURE2D_DESC& dest,
+                                    std::uint32_t width, std::uint32_t height) {
+    const bool p010 = dest.Format == DXGI_FORMAT_P010;
+    if (!p010 && dest.Format != DXGI_FORMAT_NV12 && dest.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        last_fault_ = {"ScRGBDestinationFormat", DXGI_ERROR_UNSUPPORTED};
+        return false;
+    }
+    const HRESULT layout = check_conversion_destination(device_.Get(), destination, dest, width, height);
+    if (FAILED(layout)) {
+        last_fault_ = {p010 ? "HDR10Destination" : "ScRGBDestination", layout};
+        return false;
+    }
+    if (p010) {
+        // Recheck the live output after the wait, including on a cached replay.
+        const HRESULT output_status = check_hdr10_output();
+        if (FAILED(output_status)) {
+            last_fault_ = {"HDR10Output", output_status};
+            return false;
+        }
+    } else {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_white_refresh_) {
+            if (const auto white = query_inverse_sdr_white(device_name_)) {
+                inverse_sdr_white_ = *white;
+                white_known_ = true;
+            }
+            next_white_refresh_ = now + std::chrono::seconds(2);
+        }
+    }
+    auto status = hdr_->prepare(device_.Get(), load_d3dcompile(), p010, width, height);
+    if (FAILED(status.hr)) {
+        last_fault_ = {status.stage, status.hr};
+        return false;
+    }
+    auto* intermediate = hdr_->target(p010);
+    auto* commands = hdr_->commands();
+    hdr_->record(p010, inverse_sdr_white_);
+    if (!p010 && cursor_compositing_enabled_) {
+        composite_cursor(commands, intermediate, hdr_pointer_, hdr_->source_width(), hdr_->source_height());
+    }
+    const bool copy = p010 || (dest.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                              dest.Width == width && dest.Height == height);
+    if (copy) {
+        // P010 -> P010 is a whole-resource copy of both planes. The encoder
+        // texture does not need shader/RT bind flags; never copy across formats.
+        commands->CopyResource(destination, intermediate);
+    }
+    status = hdr_->submit(device_.Get(), context_.Get());
+    if (FAILED(status.hr)) {
+        last_fault_ = {status.stage, status.hr};
+        return false;
+    }
+    // oneVPL uses a padded NV12 allocation; the existing video processor
+    // writes its content rect, preserving the legacy NV12 convention.
+    return copy || scale_texture(intermediate, destination, width, height, width, height,
+                                 DXGI_FORMAT_B8G8R8A8_UNORM, dest.Format);
 }
 
 bool DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* destination,
@@ -374,10 +719,12 @@ bool DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* des
         description.OutputWidth = destination_width;
         description.OutputHeight = destination_height;
         description.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
-        if (FAILED(video_device_->CreateVideoProcessorEnumerator(&description, &video_enumerator_))) {
+        if (const HRESULT hr = video_device_->CreateVideoProcessorEnumerator(&description, &video_enumerator_); FAILED(hr)) {
+            last_fault_ = {"CreateVideoProcessorEnumerator", hr};
             return false;
         }
-        if (FAILED(video_device_->CreateVideoProcessor(video_enumerator_.Get(), 0, &video_processor_))) {
+        if (const HRESULT hr = video_device_->CreateVideoProcessor(video_enumerator_.Get(), 0, &video_processor_); FAILED(hr)) {
+            last_fault_ = {"CreateVideoProcessor", hr};
             video_enumerator_.Reset();
             return false;
         }
@@ -392,16 +739,18 @@ bool DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* des
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_description{};
     input_description.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> input_view;
-    if (FAILED(video_device_->CreateVideoProcessorInputView(source, video_enumerator_.Get(),
-                                                            &input_description, &input_view))) {
+    if (const HRESULT hr = video_device_->CreateVideoProcessorInputView(source, video_enumerator_.Get(),
+                                                            &input_description, &input_view); FAILED(hr)) {
+        last_fault_ = {"CreateVideoProcessorInputView", hr};
         return false;
     }
 
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_description{};
     output_description.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> output_view;
-    if (FAILED(video_device_->CreateVideoProcessorOutputView(destination, video_enumerator_.Get(),
-                                                             &output_description, &output_view))) {
+    if (const HRESULT hr = video_device_->CreateVideoProcessorOutputView(destination, video_enumerator_.Get(),
+                                                             &output_description, &output_view); FAILED(hr)) {
+        last_fault_ = {"CreateVideoProcessorOutputView", hr};
         return false;
     }
 
@@ -415,8 +764,9 @@ bool DesktopCapture::scale_texture(ID3D11Texture2D* source, ID3D11Texture2D* des
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = input_view.Get();
-    if (FAILED(video_context_->VideoProcessorBlt(video_processor_.Get(), output_view.Get(), 0, 1,
-                                                 &stream))) {
+    if (const HRESULT hr = video_context_->VideoProcessorBlt(video_processor_.Get(), output_view.Get(), 0, 1,
+                                                 &stream); FAILED(hr)) {
+        last_fault_ = {"VideoProcessorBlt", hr};
         video_processor_.Reset();
         video_enumerator_.Reset();
         return false;
@@ -630,13 +980,7 @@ void DesktopCapture::update_cursor_shape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& 
     cursor_hotspot_y_ = shape.HotSpot.y;
 }
 
-void DesktopCapture::composite_cursor(ID3D11Texture2D* destination,
-                                      const DXGI_OUTDUPL_FRAME_INFO& frame,
-                                      std::uint32_t content_width, std::uint32_t content_height) {
-    if (!destination || content_width < 2 || content_height < 2) return;
-    if (!frame.PointerPosition.Visible) return;
-    if (!ensure_cursor_pipeline()) return;
-
+void DesktopCapture::update_acquired_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& frame) {
     // ★★ 形状**只在变化的那一帧**才取：`PointerShapeBufferSize` 非零就是这个信号。
     //    ⇒ 平时（光标只是移动）这里连一次 GetFramePointerShape 都不做，更不上传纹理。
     //    形状变化的时刻只有"换了光标形状"（切到文本光标、动画光标的一帧）那几次。
@@ -649,6 +993,13 @@ void DesktopCapture::composite_cursor(ID3D11Texture2D* destination,
             update_cursor_shape(shape, cursor_shape_buffer_.data(), required);
         }
     }
+}
+
+void DesktopCapture::composite_cursor(ID3D11DeviceContext* draw, ID3D11Texture2D* destination,
+                                      const DXGI_OUTDUPL_POINTER_POSITION& pointer,
+                                      std::uint32_t content_width, std::uint32_t content_height) {
+    if (!destination || content_width < 2 || content_height < 2 || !pointer.Visible) return;
+    if (!ensure_cursor_pipeline()) return;
     if (!cursor_texture_view_ || cursor_width_ == 0 || cursor_height_ == 0) return;
 
     D3D11_TEXTURE2D_DESC destination_description{};
@@ -662,10 +1013,10 @@ void DesktopCapture::composite_cursor(ID3D11Texture2D* destination,
     const float scale_y = static_cast<float>(destination_description.Height) /
                           static_cast<float>(content_height);
     const float left =
-        (static_cast<float>(frame.PointerPosition.Position.x) - static_cast<float>(cursor_hotspot_x_)) *
+        (static_cast<float>(pointer.Position.x) - static_cast<float>(cursor_hotspot_x_)) *
         scale_x;
     const float top =
-        (static_cast<float>(frame.PointerPosition.Position.y) - static_cast<float>(cursor_hotspot_y_)) *
+        (static_cast<float>(pointer.Position.y) - static_cast<float>(cursor_hotspot_y_)) *
         scale_y;
     const float width = static_cast<float>(cursor_width_) * scale_x;
     const float height = static_cast<float>(cursor_height_) * scale_y;
@@ -695,11 +1046,11 @@ void DesktopCapture::composite_cursor(ID3D11Texture2D* destination,
     const UINT stride = 4 * sizeof(float);
     const UINT offset = 0;
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context_->Map(cursor_vertices_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+    if (FAILED(draw->Map(cursor_vertices_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         return;
     }
     std::memcpy(mapped.pData, vertices, sizeof(vertices));
-    context_->Unmap(cursor_vertices_.Get(), 0);
+    draw->Unmap(cursor_vertices_.Get(), 0);
 
     D3D11_VIEWPORT viewport{};
     viewport.Width = view_width;
@@ -707,30 +1058,30 @@ void DesktopCapture::composite_cursor(ID3D11Texture2D* destination,
     viewport.MaxDepth = 1.0f;
 
     ID3D11RenderTargetView* targets[1] = {cursor_render_target_.Get()};
-    context_->OMSetRenderTargets(1, targets, nullptr);
-    context_->RSSetViewports(1, &viewport);
-    context_->IASetInputLayout(cursor_input_layout_.Get());
-    context_->IASetVertexBuffers(0, 1, cursor_vertices_.GetAddressOf(), &stride, &offset);
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context_->VSSetShader(cursor_vertex_shader_.Get(), nullptr, 0);
-    context_->PSSetShader(cursor_pixel_shader_.Get(), nullptr, 0);
-    context_->PSSetShaderResources(0, 1, cursor_texture_view_.GetAddressOf());
-    context_->PSSetSamplers(0, 1, cursor_sampler_.GetAddressOf());
+    draw->OMSetRenderTargets(1, targets, nullptr);
+    draw->RSSetViewports(1, &viewport);
+    draw->IASetInputLayout(cursor_input_layout_.Get());
+    draw->IASetVertexBuffers(0, 1, cursor_vertices_.GetAddressOf(), &stride, &offset);
+    draw->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    draw->VSSetShader(cursor_vertex_shader_.Get(), nullptr, 0);
+    draw->PSSetShader(cursor_pixel_shader_.Get(), nullptr, 0);
+    draw->PSSetShaderResources(0, 1, cursor_texture_view_.GetAddressOf());
+    draw->PSSetSamplers(0, 1, cursor_sampler_.GetAddressOf());
     const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    context_->OMSetBlendState(cursor_blend_.Get(), blend_factor, 0xffffffffu);
-    context_->Draw(6, 0);
+    draw->OMSetBlendState(cursor_blend_.Get(), blend_factor, 0xffffffffu);
+    draw->Draw(6, 0);
 
     // ★★ 用完就清。D3D11 的 state 是 **context 级**的，而这些绑定绝不能留给下一次
     //    acquire 里的 VideoProcessorBlt —— 那个调用有自己的 output view，与一张仍然
     //    绑着的 RTV 打架不是我们想调试的东西（而且它不会报错，只会行为诡异）。
     ID3D11RenderTargetView* no_targets[1] = {nullptr};
-    context_->OMSetRenderTargets(1, no_targets, nullptr);
-    context_->OMSetBlendState(nullptr, blend_factor, 0xffffffffu);
+    draw->OMSetRenderTargets(1, no_targets, nullptr);
+    draw->OMSetBlendState(nullptr, blend_factor, 0xffffffffu);
     ID3D11ShaderResourceView* no_resources[1] = {nullptr};
-    context_->PSSetShaderResources(0, 1, no_resources);
-    context_->PSSetShader(nullptr, nullptr, 0);
-    context_->VSSetShader(nullptr, nullptr, 0);
-    context_->IASetInputLayout(nullptr);
+    draw->PSSetShaderResources(0, 1, no_resources);
+    draw->PSSetShader(nullptr, nullptr, 0);
+    draw->VSSetShader(nullptr, nullptr, 0);
+    draw->IASetInputLayout(nullptr);
 }
 
 } // namespace remoe

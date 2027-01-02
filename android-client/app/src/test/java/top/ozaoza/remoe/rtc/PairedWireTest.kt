@@ -13,6 +13,9 @@ import top.ozaoza.remoe.protocol.InputType
 import top.ozaoza.remoe.protocol.Protocol
 import top.ozaoza.remoe.protocol.ProtocolException
 import top.ozaoza.remoe.protocol.RemoteInputEvent
+import top.ozaoza.remoe.protocol.RemoteUnlockDetail
+import top.ozaoza.remoe.protocol.RemoteUnlockState
+import top.ozaoza.remoe.protocol.RemoteUnlockStateCodec
 import top.ozaoza.remoe.protocol.StreamHeaderCodec
 import top.ozaoza.remoe.protocol.StreamReadyCodec
 import top.ozaoza.remoe.protocol.TextInputCodec
@@ -107,7 +110,14 @@ class PairedWireTest {
     }
 
     @Test fun adaptationFlagsAreOffByDefaultAndIndependentInCbrConfig() {
-        assertEquals(0x73f, PairedWire.PAIRED_FLAGS)
+        assertEquals(0x373f, PairedWire.PAIRED_FLAGS)
+        val switching = PairedWire.parseAnswer(sdp(marker, adaptationMarker, "a=x-remoe-hdr10:1", "a=x-remoe-hdr-switch:1"))
+        assertEquals(0x13b, PairedWire.prepareConfig(config, switching).session.flags)
+        assertEquals(0x313b, PairedWire.prepareConfig(config, switching, preferHdr10 = true).session.flags)
+        assertEquals(0x73f, PairedWire.PAIRED_FLAGS and (PairedWire.HDR10 or PairedWire.HDR_SWITCH).inv())
+        val hdr = PairedWire.parseAnswer(sdp(marker, adaptationMarker, "a=x-remoe-hdr10:1"))
+        assertEquals(0x13b, PairedWire.prepareConfig(config, hdr).session.flags)
+        assertEquals(0x113b, PairedWire.prepareConfig(config, hdr, preferHdr10 = true).session.flags)
         val answer = PairedWire.parseAnswer(sdp(marker, fileMarker, adaptationMarker))
         assertTrue(answer.offersAdaptation)
         val default = PairedWire.prepareConfig(config, answer)
@@ -180,6 +190,24 @@ class PairedWireTest {
         assertEquals(Protocol.STREAM_MAGIC, paired.normalizeInboundControl(stream))
         assertEquals(5120, StreamHeaderCodec.decode(stream).width)
         assertEquals(1440, StreamHeaderCodec.decode(stream).height)
+    }
+
+    @Test fun retiredUnlockCredentialsAreNeverSentButOldProgressStillDecodes() {
+        val credentialFrame = ByteBuffer.allocate(23).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x434c4e55).putShort(11).putShort(20).putInt(3).putInt(7).putInt(0)
+            .put(0x41).put(0).put(0x42).array()
+        for (answer in PairedWire.Answer.entries) {
+            val wire = PairedWire.prepareConfig(config, answer).session
+            rejects { wire.encodeControl(credentialFrame) }
+
+            val progress = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(0x53524c55).putShort(wire.version.toShort()).putShort(20)
+                .putShort(6).putShort(9).putLong(0).array()
+            assertEquals(RemoteUnlockStateCodec.MAGIC, wire.normalizeInboundControl(progress))
+            val report = RemoteUnlockStateCodec.decode(progress)
+            assertEquals(RemoteUnlockState.FAILED, report.state)
+            assertEquals(RemoteUnlockDetail.NOT_LOCKED, report.detail)
+        }
     }
 
     @Test fun originalEditsStayIntactAndCommitFramesAreNeverNegotiated() {

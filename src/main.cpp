@@ -2,6 +2,7 @@
 #include "gdi_capture.h"
 #else
 #include "desktop_capture.h"
+#include "capture_fast_retry.h"
 #endif
 #if defined(REMOE_X264_HOST)
 #include "x264_encoder.h"
@@ -11,12 +12,14 @@
 #include "video_encoder.h"
 #endif
 #include "adaptive_stream_controller.h"
+#include "paired_link_liveness.h"
 #include "paired_encoder_recovery.h"
 #include "paired_resolution.h"
 #include "paired_display_policy.h"
 #include "clipboard.h"
 #include "encoded_video_frame.h"
 #include "host_identity.h"
+#include "host_setup.h"
 #if defined(REMOE_HOST_PANEL) || defined(REMOE_ENABLE_PAIRED_DIRECT)
 #include "paired_host_panel.h"
 #endif
@@ -29,19 +32,14 @@
 #include "protocol.h"
 #include "paired_text.h"
 #include "paired_wire.h"
+#include "paired_hdr10.h"
 #include "native_file_session.h"
 #include "user_file_clipboard.h"
 static_assert(remoe::paired_wire::kFileMagic == remoe::kFileClipboardMagic);
 static_assert(remoe::paired_wire::kFileHeaderSize == sizeof(remoe::FileClipboardHeader));
 #include "secure_desktop.h"
-// The secure-desktop input path: SendInput is refused on Winlogon, HID reports are not.
+#include "input_desktop_thread.h"
 #include "vhid_keyboard.h"
-// ★ RDP unlock support: credential storage (DPAPI) and the diagnostics the client needs.
-//   NOTE: the host does NOT drive the RDP session itself - Windows refuses to let an RDP client
-//   connect to the console session that runs it ("你正在运行一个控制台会话"), and the host worker
-//   IS in that session. The client owns the RDP session; the host only stores the credential.
-#include "remote_unlock.h"
-#include "account_identity.h"
 // ★ Automatic tscon: when an RDP client logs on to a locked PC, move that session back to the
 //   physical console automatically (the one step of the unlock chain worth automating).
 #include "auto_tscon.h"
@@ -303,6 +301,7 @@ struct Options {
     // Zero means the operator did not configure a server-side limit.
     std::uint32_t max_fps = 0;
     std::uint32_t max_bitrate_mbps = 0;
+    std::function<void()> on_online;
     std::string signaling_url;
     bool repair = false;
     bool legacy_invite = false;
@@ -470,7 +469,7 @@ std::optional<std::wstring> service_stop_event_argument() {
 // - is what lets the launcher .bat print a truthful "Host exited with code N":
 // the parent no longer detaches, it waits, so the number it reports is the real
 // host's, not the stub's. See the comment on the WaitForSingleObject below.
-int relaunch_as_admin_if_requested() {
+int relaunch_as_admin_if_requested(bool setup = false) {
     int argument_count = 0;
     wchar_t** arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
     if (!arguments) {
@@ -478,7 +477,7 @@ int relaunch_as_admin_if_requested() {
                                  std::to_string(GetLastError()));
     }
 
-    bool requested = false;
+    bool requested = setup;
     std::wstring parameters;
     for (int i = 1; i < argument_count; ++i) {
         const std::wstring_view argument(arguments[i]);
@@ -980,7 +979,8 @@ VideoSendResult send_webcodecs_packet(remoe::WebRtcTransport& transport,
                                       const remoe::EncodedVideoFrame& packet,
                                       std::uint64_t frame_number,
                                       std::uint64_t timestamp_us,
-                                      std::size_t maximum_buffered_bytes) {
+                                      std::size_t maximum_buffered_bytes,
+                                      std::uint32_t flags = 0) {
     const std::span<const std::uint8_t> encoded_video(packet.data);
     if (encoded_video.empty() ||
         encoded_video.size() > (std::numeric_limits<std::uint32_t>::max)()) {
@@ -991,6 +991,7 @@ VideoSendResult send_webcodecs_packet(remoe::WebRtcTransport& transport,
     }
 
     remoe::protocol::VideoChunkHeader header;
+    header.flags = flags;
     header.frame_size = static_cast<std::uint32_t>(encoded_video.size());
     header.frame_number = frame_number;
     header.timestamp_us = timestamp_us;
@@ -1208,13 +1209,8 @@ std::string narrow_for_log(const std::wstring& wide) {
     return narrow;
 }
 
-// HID Keyboard/Keypad usage ids (page 0x07) used by the virtual-keyboard path.
-//
-// Only what a PIN or a password realistically contains is mapped: digits, both letter
-// cases, and the punctuation that appears in passwords. A character outside this table is
-// reported by name (type_text_via_virtual_keyboard logs the code point) rather than being
-// skipped, because a silently dropped character produces a wrong password and a failed
-// unlock with nothing in the log to explain it.
+// The ordinary-desktop fallback has a limited HID character set. Reject
+// unsupported characters without writing their code points to a log.
 constexpr unsigned char kHidUsageBackspace = 0x2A;
 // Modifier bitmap bits in a boot keyboard report.
 constexpr unsigned char kHidModifierLeftShift = 0x02;
@@ -1283,19 +1279,8 @@ bool hid_usage_for_character(wchar_t character, unsigned char& usage, unsigned c
     }
 }
 
-// Types UTF-8 text through the virtual keyboard instead of SendInput.
-//
-// This is the secure-desktop path. It is deliberately separate from inject_text_input's
-// SendInput block rather than a flag inside it, because the two differ in more than the
-// call they make:
-//
-//   * SendInput takes UTF-16 and uses KEYEVENTF_UNICODE, so any character is one report.
-//   * A boot keyboard report carries HID *usages*, one per key, so this maps characters to
-//     usages and knows the layout. Only the characters a PIN or password actually uses are
-//     mapped here - digits, letters, and the punctuation common in passwords. Anything else
-//     is reported rather than silently dropped, because a silently skipped character turns
-//     into a wrong password and a failed unlock with no explanation.
-//
+// Ordinary-desktop fallback only. The login desktop uses Windows input
+// validation and never sends the text through a second input path.
 // ★ Backspaces come first, matching the order the client sends them in: the client describes
 //   "N backspaces, then this text", which is how a text field is corrected.
 bool type_text_via_virtual_keyboard(const remoe::protocol::TextInputHeader& header,
@@ -1327,8 +1312,7 @@ bool type_text_via_virtual_keyboard(const remoe::protocol::TextInputHeader& head
         unsigned char usage = 0;
         unsigned char modifier = 0;
         if (!hid_usage_for_character(character, usage, modifier)) {
-            append_capture_log("virtual keyboard: no HID usage for U+" +
-                               std::to_string(static_cast<unsigned>(character)));
+            append_capture_log("virtual keyboard: unsupported character");
             return false;
         }
         if (!keyboard.tap(modifier, usage, error)) {
@@ -1344,7 +1328,7 @@ bool type_text_via_virtual_keyboard(const remoe::protocol::TextInputHeader& head
 bool inject_text_input(const remoe::protocol::TextInputHeader& header,
                        std::span<const std::uint8_t> payload,
                        bool& injection_warning_shown,
-                       remoe::SecureDesktop& secure_desktop,
+                       bool default_desktop,
                        remoe::VhidKeyboard& virtual_keyboard,
                        bool& virtual_keyboard_tried) {
     std::vector<INPUT> inputs;
@@ -1385,30 +1369,15 @@ bool inject_text_input(const remoe::protocol::TextInputHeader& header,
     }
 
     if (inputs.empty()) return true;
-    // Same desktop rule as the key/mouse path: the queue belongs to a desktop, and
-    // only a thread ON that desktop can inject into it.
-    secure_desktop.follow_input_desktop(std::chrono::milliseconds(0));
-    // Clear the error first: a successful paste must not report the code left behind
-    // by the desktop query above.
+    // InputDesktopThread has attached before dispatch. Never retarget a rejected batch.
     SetLastError(ERROR_SUCCESS);
-    const bool pasted = SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
-                                  sizeof(INPUT)) == static_cast<UINT>(inputs.size());
-    const DWORD paste_error = pasted ? ERROR_SUCCESS : GetLastError();
-
-    // ★★★ Secure desktop: SendInput is refused, the virtual keyboard is not.
-    //
-    // Measured 2026-10-23, SYSTEM in session 1 with the thread attached to Winlogon: every
-    // SendInput form returns ERROR_ACCESS_DENIED (Win32 5). HID reports enter the input
-    // stack below that check, so the same text typed through VirtualInput reaches the lock
-    // screen - verified 2026-10-24 by typing a PIN at a locked test VM and seeing it appear.
-    //
-    // The fallback is deliberately HERE rather than in the caller: the caller only knows
-    // "text arrived", and this function is the only place that knows whether the ordinary
-    // path was refused. Trying SendInput first keeps the ordinary desktop on the path that
-    // has always worked, and the virtual keyboard only pays for itself when it is needed.
-    if (!pasted) {
-        // Lazily opened: on an unlocked desktop this never runs, so a host without the
-        // driver installed keeps working exactly as before.
+    const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+    if (sent == inputs.size()) return true;
+    const DWORD paste_error = GetLastError();
+    // Keep the existing fallback only on the ordinary desktop. Do not retry
+    // partial input or forward login text through a second input method.
+    if (default_desktop && sent == 0) {
+        // Lazily opened only if ordinary desktop input failed.
         if (!virtual_keyboard_tried) {
             virtual_keyboard_tried = true;
             std::string open_error;
@@ -1425,44 +1394,12 @@ bool inject_text_input(const remoe::protocol::TextInputHeader& header,
                                remoe::SecureDesktop::current_desktop_name());
             if (typed) return true;
         }
-
-        append_capture_log("text input REJECTED desktop=" +
-                           remoe::SecureDesktop::current_desktop_name() + " input_desktop=" +
-                           remoe::SecureDesktop::input_desktop_name() + " err=" +
-                           std::to_string(paste_error));
-        if (!injection_warning_shown) {
-            std::cerr << "Warning: Windows rejected remote text injection ("
-                      << remoe::win32_error_text(paste_error) << ") on desktop '"
-                      << remoe::SecureDesktop::current_desktop_name() << "' (input desktop '"
-                      << remoe::SecureDesktop::input_desktop_name() << "')\n";
-            injection_warning_shown = true;
-        }
     }
-    return true;
-}
-
-// ★ Input had NO observability: injection only spoke up on failure, and that goes to a console
-// whose redirected log file is permanently 0 bytes. So "the remote ignored my key" was
-// indistinguishable from "the key never arrived" — exactly the gap that made the report
-// "keyboard does nothing" unanswerable. Every injected event now leaves a throttled line in
-// capture.log, which is the log that is actually written.
-std::string hex_byte(unsigned value) {
-    static const char digits[] = "0123456789ABCDEF";
-    std::string text = "0x";
-    text += digits[(value >> 4) & 0xFu];
-    text += digits[value & 0xFu];
-    return text;
-}
-
-std::string describe_input_event(const remoe::protocol::InputEvent& event) {
-    std::string text = "type=" + std::to_string(static_cast<int>(event.type)) +
-                       " value1=" + std::to_string(event.value1) +
-                       " value2=" + std::to_string(event.value2) +
-                       " flags=" + std::to_string(event.flags);
-    if (event.type == remoe::protocol::InputType::Keyboard) {
-        text += " scan=" + hex_byte(static_cast<unsigned>(event.value1) & 0xFFu);
+    if (!injection_warning_shown) {
+        append_capture_log("text input rejected; err=" + std::to_string(paste_error));
+        injection_warning_shown = true;
     }
-    return text;
+    return false;
 }
 
 bool inject_input_event(const remoe::protocol::InputEvent& event,
@@ -1470,8 +1407,7 @@ bool inject_input_event(const remoe::protocol::InputEvent& event,
                         std::uint32_t output_width, std::uint32_t output_height,
                         std::unordered_set<std::uint32_t>& pressed_keys,
                         std::unordered_set<remoe::protocol::InputType>& pressed_buttons,
-                        bool& injection_warning_shown,
-                        remoe::SecureDesktop& secure_desktop) {
+                        bool& injection_warning_shown) {
     using remoe::protocol::InputType;
     INPUT input{};
     const bool release = (event.flags & remoe::protocol::kInputRelease) != 0;
@@ -1587,9 +1523,6 @@ bool inject_input_event(const remoe::protocol::InputEvent& event,
                 cleared_stale = true;
             }
             if (release_count != 0) {
-                // Same desktop rule as every other injection: a key-up delivered to the wrong
-                // desktop would leave the modifier latched after the lock ends.
-                secure_desktop.follow_input_desktop(std::chrono::milliseconds(0));
                 SendInput(release_count, release_win, sizeof(INPUT));
             }
 
@@ -1670,89 +1603,20 @@ bool inject_input_event(const remoe::protocol::InputEvent& event,
     } else {
         input.mi.dwExtraInfo = marker;
     }
-    // ★★★ THIS THREAD MUST BE ON THE SAME DESKTOP AS THE INPUT QUEUE.
-    //
-    // SendInput inserts into the input queue of the desktop the CALLING THREAD is
-    // attached to. A thread left on Default therefore aims every keystroke at a
-    // desktop nobody can see, and Windows answers ERROR_ACCESS_DENIED (Win32 5) -
-    // which is exactly what the log showed while the capture thread was happily
-    // rendering the lock screen:
-    //
-    //     [input] type=9 ... injected=REJECTED desktop=Default input_desktop=Winlogon err=5
-    //
-    // So this thread follows the input desktop too. It and the capture thread end up
-    // on the SAME desktop (both call OpenInputDesktop and compare by name), which is
-    // why they no longer fight - the earlier back-and-forth was the input thread
-    // switching to Winlogon while the capture thread was still on Default, i.e. one
-    // of them lagging a frame, not two different targets.
-    //
-    // The 250 ms throttle keeps this cheap on mouse-move rates. A rejection retries
-    // immediately and without the throttle, because a rejection is precisely when
-    // the desktop answer has to be current.
-    secure_desktop.follow_input_desktop(std::chrono::milliseconds(250));
-    // Clear the error first: SendInput does not reset it on success, so a stale code
-    // from the desktop query above would make a SUCCESSFUL injection look refused.
+    // Never replay an event on another desktop after an access failure.
     SetLastError(ERROR_SUCCESS);
-    bool injected = SendInput(1, &input, sizeof(input)) == 1;
-    DWORD injection_error = injected ? ERROR_SUCCESS : GetLastError();
-    if (!injected) {
-        // Ask again with no throttle: the rejection may BE the desktop change.
-        secure_desktop.follow_input_desktop(std::chrono::milliseconds(0));
-        const std::string note = secure_desktop.take_note();
-        if (!note.empty()) append_capture_log(note);
-        SetLastError(ERROR_SUCCESS);
-        injected = SendInput(1, &input, sizeof(input)) == 1;
-        injection_error = injected ? ERROR_SUCCESS : GetLastError();
-    }
+    const bool injected = SendInput(1, &input, sizeof(input)) == 1;
+    const DWORD injection_error = injected ? ERROR_SUCCESS : GetLastError();
     if (!injected && !injection_warning_shown) {
-        // Say WHICH desktop the key was aimed at, what the error actually was, and
-        // whether a desktop could even be opened. "rejected" alone sent an earlier
-        // investigation down the wrong path for a whole evening (0.8.16 probe).
-        std::cerr << "Warning: Windows rejected remote input ("
-                  << remoe::win32_error_text(injection_error) << ") on desktop '"
-                  << remoe::SecureDesktop::current_desktop_name() << "' (input desktop '"
-                  << remoe::SecureDesktop::input_desktop_name() << "')\n";
+        // Never log scan codes, event values or login text.
+        append_capture_log("remote input rejected; err=" + std::to_string(injection_error));
         injection_warning_shown = true;
-    }
-
-    // ★ Throttle BY KIND, not globally. Mouse movement arrives dozens of times a second and
-    // would bury everything else under it — but a key press is rare AND is precisely the event
-    // that has to be visible. The first version throttled every event together, so a key press
-    // twelve events into a session was dropped and the log read as "no keyboard at all".
-    static std::atomic_uint32_t mouse_move_log_count{0};
-    static std::atomic_uint32_t other_log_count{0};
-    bool should_log = !injected; // a rejection is always worth a line
-    if (!should_log && event.type == remoe::protocol::InputType::MouseMove) {
-        const std::uint32_t index = mouse_move_log_count.fetch_add(1);
-        should_log = index < 5 || index % 1000 == 0;
-    } else if (!should_log) {
-        // Keyboard, buttons, wheel: low rate, so log a generous first batch then heartbeat.
-        const std::uint32_t index = other_log_count.fetch_add(1);
-        should_log = index < 40 || index % 300 == 0;
-    }
-    if (should_log) {
-        // ★ Record the desktop and the actual error on a rejection. "injected=REJECTED"
-        //   on its own is unactionable; "on Winlogon, Win32 5" says whether the key
-        //   went to the wrong desktop, whether the desktop refused it, or whether the
-        //   call was malformed.
-        std::string line = "[input] " + describe_input_event(event);
-        if (injected) {
-            line += " injected=ok";
-        } else {
-            line += " injected=REJECTED desktop=" + remoe::SecureDesktop::current_desktop_name();
-            line += " input_desktop=" + remoe::SecureDesktop::input_desktop_name();
-            line += (injection_error == ERROR_SUCCESS
-                         ? " err=<none>"
-                         : " err=" + std::to_string(injection_error));
-        }
-        append_capture_log(line);
     }
     return true;
 }
 
 void release_remote_inputs(std::unordered_set<std::uint32_t>& pressed_keys,
-                           std::unordered_set<remoe::protocol::InputType>& pressed_buttons,
-                           remoe::SecureDesktop& secure_desktop) {
+                           std::unordered_set<remoe::protocol::InputType>& pressed_buttons) {
     std::vector<INPUT> inputs;
     inputs.reserve(pressed_keys.size() + pressed_buttons.size());
     for (std::uint32_t key : pressed_keys) {
@@ -1776,9 +1640,7 @@ void release_remote_inputs(std::unordered_set<std::uint32_t>& pressed_keys,
         inputs.push_back(input);
     }
     if (!inputs.empty()) {
-        // A key-up sent to the wrong desktop leaves the key stuck down after the lock
-        // ends, so this path follows the input desktop as well.
-        secure_desktop.follow_input_desktop(std::chrono::milliseconds(0));
+        // The input worker releases on its previous desktop before leaving it.
         SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
     }
     pressed_keys.clear();
@@ -2965,6 +2827,7 @@ int run(const Options& options) {
     std::cout << "\nRegistering with signaling server...\n" << std::flush;
 
     const auto epoch = Clock::now();
+    std::optional<Clock::time_point> released_silent_peer;
     bool first_registration = true;
     bool invite_printed = false;
 
@@ -3022,22 +2885,12 @@ int run(const Options& options) {
 
         auto session_flag = std::make_shared<std::atomic_bool>(true);
         auto& session_running = *session_flag;
+        remoe::PairedLinkLiveness link_liveness;
         std::atomic_bool key_frame_requested{false};
         std::atomic_bool cursor_state_refresh_requested{false};
         std::atomic_bool clipboard_enabled{false};
-        // ★ Secure-desktop follow state. One instance for the session loop's own
-        //   thread (capture) - attaching is a per-thread property, so the WebRTC
-        //   thread needs its own and gets one inside the input callback.
+        // Capture keeps its own desktop and does not inject input.
         remoe::SecureDesktop secure_desktop;
-        // ★★★ The virtual keyboard is the secure-desktop input path.
-        //
-        // SendInput is refused on Winlogon (Win32 5, measured in ten forms); HID reports are
-        // not. virtual_keyboard is opened lazily - only after the ordinary path has actually
-        // been refused - so a host without the driver installed behaves exactly as before,
-        // and an ordinary desktop never pays for it.
-        //
-        // virtual_keyboard_tried records that the open was already attempted, so a machine
-        // without the driver logs one clear line instead of retrying on every keystroke.
         remoe::VhidKeyboard virtual_keyboard;
         bool virtual_keyboard_tried = false;
         // ★ 0.8.15: 客户端是否要历史列表（RequestClipboardHistory）。会话级：断连即回到
@@ -3098,30 +2951,22 @@ int run(const Options& options) {
         std::unordered_set<std::uint32_t> pressed_keys;
         std::unordered_set<remoe::protocol::InputType> pressed_buttons;
         bool injection_warning_shown = false;
-        // ★★★ Injection is performed BY THE SESSION LOOP, not by the WebRTC thread.
-        //
-        // This is structural, not stylistic. SetThreadDesktop makes a thread's
-        // attachment exclusive: when a second thread attaches to a desktop the first
-        // one is moved off it. With the WebRTC thread injecting and the session loop
-        // capturing, both had to sit on Winlogon while locked, and they spent the
-        // whole lock evicting each other - measured 2026-10-23 18:44:
-        //
-        //     Default -> Winlogon        (session loop attaches)
-        //     Default -> Winlogon        (WebRTC thread attaches, evicting it)
-        //     injected=REJECTED desktop=Default input_desktop=Winlogon err=5
-        //
-        // i.e. by the time SendInput ran, the calling thread had already been pushed
-        // back to Default. One process gets ONE thread on a desktop, so every desktop
-        // operation - duplication AND injection - must happen on the same thread.
-        //
-        // The WebRTC thread therefore only queues what it received; the session loop
-        // drains this queue right before it captures, when it is demonstrably on the
-        // right desktop. The queue is bounded (kMaxQueuedInput) so a burst of mouse
-        // moves cannot grow without limit if the loop falls behind; dropping the
-        // OLDEST is right for pointer motion, where only the latest position matters.
-        std::mutex pending_input_mutex;
-        std::vector<remoe::protocol::InputEvent> pending_input;
-        std::vector<std::vector<std::uint8_t>> pending_text;
+        // Scope the worker to the session. Its before-leave callback also runs on
+        // teardown, before the pressed-state containers above are destroyed.
+        remoe::InputDesktopThread input_thread([&] {
+            release_remote_inputs(pressed_keys, pressed_buttons);
+            injection_warning_shown = false;
+        }, {}, remoe::InputDesktopThread::kInputAccess | DESKTOP_CREATEWINDOW, "input");
+        struct InputBounds {
+            std::int32_t left, top;
+            std::uint32_t width, height;
+        };
+        const auto current_bounds = [&]() -> InputBounds {
+            return {capture->left(), capture->top(), capture->width(), capture->height()};
+        };
+        // Only the capture loop reads the capture object. Publish one coherent
+        // rectangle to the control callback, even while replacing the encoder.
+        std::atomic<InputBounds> input_bounds{current_bounds()};
         std::atomic<remoe::WebRtcTransport*> active_transport{nullptr};
         remoe::paired_text::Inbound paired_text_inbound;
         remoe::NativeFileSession native_files;
@@ -3149,6 +2994,10 @@ int run(const Options& options) {
         remoe::WebRtcTransport::Callbacks control_callbacks;
         control_callbacks.paired_control = true;
         control_callbacks.paired_file = options.enable_file_clipboard;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+        control_callbacks.paired_hdr10 = true;
+        remoe::paired_hdr10::Upgrade hdr_upgrade;
+#endif
 #if defined(REMOE_ENABLE_SYSTEM_AUDIO)
         control_callbacks.allow_system_audio_send = options.enable_system_audio;
 #endif
@@ -3180,6 +3029,7 @@ int run(const Options& options) {
             key_frame_requested = true;
         };
         control_callbacks.on_video_feedback = [&](auto feedback) {
+            link_liveness.received(Clock::now());
             if (auto controller = current_adaptive_controller()) {
                 remoe::AdaptiveStreamController::NetworkFeedback observation;
                 observation.receiver_report = feedback.receiver_report;
@@ -3197,6 +3047,18 @@ int run(const Options& options) {
             const auto host_receive_us = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - epoch).count());
             if (!session_running) return;
+            link_liveness.received(Clock::now());
+            if (remoe::paired_wire::retired_unlock(message)) return;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+            if (message.size() == sizeof(remoe::paired_wire::HdrMessage) &&
+                remoe::paired_wire::read_u32(message, 0) == remoe::paired_wire::kHdrMagic) {
+                remoe::paired_wire::HdrMessage reply;
+                std::memcpy(&reply, message.data(), sizeof(reply));
+                // HostControl already checked negotiated flags, size, version and direction.
+                hdr_upgrade.reply(reply);
+                return;
+            }
+#endif
             if (remoe::paired_wire::valid_file_header(message)) {
                 native_files.receive(message);
                 return;
@@ -3211,6 +3073,9 @@ int run(const Options& options) {
                     request.version == remoe::protocol::kVersion &&
                     request.header_size == sizeof(request) && request.reserved == 0 &&
                     transport) {
+                    if (transport->paired_version() == remoe::paired_wire::kPairedVersion) {
+                        link_liveness.clock_request(request.sequence, request.client_send_us, Clock::now());
+                    }
                     remoe::protocol::ClockSyncResponse response;
                     response.sequence = request.sequence;
                     response.client_send_us = request.client_send_us;
@@ -3226,99 +3091,7 @@ int run(const Options& options) {
                     return;
                 }
             }
-            // ---- remote-unlock credential (magic "UNLC") ----
-            //
-            // ★ Handled here rather than as an InputEvent because it carries a payload, and
-            //   splitting "event, then body" into two messages would race: a credential applied
-            //   to the wrong request is worse than one that fails cleanly.
-            //
-            // ★ Nothing about the body is ever logged. Not its length either - length plus a
-            //   known account name is already a hint about the password.
-            if (message.size() >= sizeof(remoe::protocol::UnlockCredentialHeader)) {
-                remoe::protocol::UnlockCredentialHeader header;
-                std::memcpy(&header, message.data(), sizeof(header));
-                if (header.magic == remoe::protocol::kUnlockCredentialMagic) {
-                    const bool valid = header.version == remoe::protocol::kVersion &&
-                        header.header_size == sizeof(header) &&
-                        header.payload_size > 0 &&
-                        header.payload_size <= remoe::protocol::kMaxUnlockCredentialSize &&
-                        message.size() == sizeof(header) + header.payload_size;
-                    if (!valid) {
-                        // Same policy as text input: diagnose and IGNORE. A malformed credential
-                        // must not take down a working session.
-                        append_capture_log("unlock: REJECTED credential message (bad size/version)");
-                        return;
-                    }
-
-                    const char* body = reinterpret_cast<const char*>(message.data()) +
-                                       sizeof(header);
-                    const std::size_t body_size = header.payload_size;
-                    const void* separator = std::memchr(body, '\0', body_size);
-                    if (!separator) {
-                        append_capture_log("unlock: REJECTED credential (no user/password separator)");
-                        return;
-                    }
-                    const std::size_t user_size =
-                        static_cast<const char*>(separator) - body;
-                    const char* password = body + user_size + 1;
-                    const std::size_t password_size = body_size - user_size - 1;
-                    if (user_size == 0 || password_size == 0) {
-                        append_capture_log("unlock: REJECTED credential (empty user or password)");
-                        return;
-                    }
-
-                    const std::string_view user(body, user_size);
-                    const std::string_view secret(password, password_size);
-
-                    // ★★★ NO LogonUser PRE-CHECK HERE. This was the bug that blocked the whole
-                    //     feature on 2026-10-25.
-                    //
-                    //     `LogonUserW` only knows NTLM/LSA local authentication. A Microsoft
-                    //     account's password is verified by CloudAP, over CredSSP/NLA - which is
-                    //     exactly what mstsc uses, and exactly what a person does in the official
-                    //     Remote Desktop client. So every form of LogonUserW rejects a CORRECT
-                    //     Microsoft-account password:
-                    //
-                    //         user@example.invalid + "."              -> 1326
-                    //         user@example.invalid + "MicrosoftAccount" -> 1326
-                    //         MicrosoftAccount\... + NULL          -> 1326
-                    //
-                    //     (Measured 2026-10-23 in tools/archive/remote-unlock-20261023, and the
-                    //     project recorded it as "MSV1_0 does not accept a Microsoft-account UPN".)
-                    //
-                    //     ⇒ A pre-check that can only produce false negatives is worse than no
-                    //       pre-check: it rejects valid credentials while the user is told their
-                    //       password is wrong. The real validator is mstsc itself - if the stored
-                    //       credential is wrong, `run_remote_unlock` reports CredentialRejected
-                    //       from mstsc's own failure, with the actual reason.
-                    //
-                    //     ★ For local accounts the LogonUser path would work, but there is no way
-                    //       to tell the two account kinds apart reliably from a bare e-mail, and
-                    //       storing a credential that mstsc then rejects costs one unlock attempt,
-                    //       not a silent failure.
-                    std::string storage_user;
-                    const auto identity = remoe::detect_account_identity();
-                    if (identity.microsoft_account) {
-                        // Microsoft account: qualify the e-mail for RDP, but do NOT verify it here.
-                        storage_user = remoe::normalize_unlock_user(user);
-                    } else {
-                        storage_user = std::string(user);
-                    }
-
-                    if (!remoe::store_remote_unlock_credential(storage_user, secret)) {
-                        append_capture_log("unlock: could not store the credential");
-                        return;
-                    }
-                    // ★ Deliberately logs the normalized USER but never the password, and never its
-                    //   length: length plus a known account name is already a hint.
-                    append_capture_log(
-                        "unlock: credential stored (DPAPI machine scope), user=" + storage_user +
-                            "; it is verified by the next unlock attempt (mstsc/NLA can accept a "
-                            "Microsoft-account password that LogonUser cannot)");
-                    return;
-                }
-            }
-            // Decode at the controlled boundary. Both text formats feed the same ordered queue.
+            // Normalize both text formats before synchronous desktop dispatch.
             if (const auto* transport = active_transport.load()) {
                 if (paired_text_inbound.normalize(message, transport->paired_version(),
                                                   transport->paired_client_flags()) ==
@@ -3329,12 +3102,7 @@ int run(const Options& options) {
                 remoe::protocol::TextInputHeader header;
                 std::memcpy(&header, message.data(), sizeof(header));
                 if (header.magic == remoe::protocol::kTextInputMagic) {
-                    const bool valid = header.version == remoe::protocol::kVersion &&
-                        header.header_size == sizeof(header) &&
-                        header.backspaces <= 4096 &&
-                        header.payload_size <= remoe::protocol::kMaxTextInputSize &&
-                        message.size() == sizeof(header) + header.payload_size;
-                    if (!valid) {
+                    if (!remoe::paired_text::valid_edit(header, message.size())) {
                         // ★ Diagnose and IGNORE. An earlier revision tore the session down here
                         // (`session_running = false`), which turned a single malformed text message
                         // into a dead session: the picture froze, input kept working (injection runs
@@ -3351,17 +3119,14 @@ int run(const Options& options) {
                             " payload_size=" + std::to_string(header.payload_size));
                         return;
                     }
-                    // Keep enough to trace delivery without persisting user text.
-                    append_text_input_log("text input received: backspaces=" + std::to_string(header.backspaces) +
-                        " bytes=" + std::to_string(header.payload_size) +
-                        " sequence=" + std::to_string(header.sequence));
-                    // ★ Queue the whole message; the session loop performs the
-                    //   injection. Same reason as pending_input: one thread per
-                    //   desktop, and that thread is the session loop.
-                    {
-                        std::lock_guard lock(pending_input_mutex);
-                        pending_text.push_back(message);
-                    }
+                    // An empty payload with backspaces is a valid edit. Do not queue
+                    // login text behind a frame or log the contents of the edit.
+                    input_thread.dispatch_input([&](remoe::InputDesktopThread::State desktop) {
+                        if (!session_running) return;
+                        inject_text_input(header, std::span<const std::uint8_t>(message).subspan(sizeof(header)),
+                                          injection_warning_shown, desktop.default_desktop,
+                                          virtual_keyboard, virtual_keyboard_tried);
+                    });
                     return;
                 }
             }
@@ -3416,8 +3181,7 @@ int run(const Options& options) {
                 std::memcpy(&event, message.data(), sizeof(event));
                 if (event.magic == remoe::protocol::kInputMagic &&
                     event.type == remoe::protocol::InputType::ReportVideoCodecs) {
-                    const std::uint32_t offer = static_cast<std::uint32_t>(event.value1) &
-                                                remoe::protocol::kAllCodecBits;
+                    const auto offer = static_cast<std::uint32_t>(event.value1);
                     {
                         std::lock_guard handshake_lock(handshake.mutex);
                         handshake.codec_offer = offer;
@@ -3644,85 +3408,19 @@ int run(const Options& options) {
                 }
                 return;
             }
-            if (valid_header && event.type == remoe::protocol::InputType::RequestRemoteUnlock) {
-                // ★★★ RDP-based remote unlock (remoe-RDP远程解锁-实施方案.md).
-                //
-                // ★ NEVER automatic. The user pressing this button is the only trigger: locking
-                //   the PC is an intent - including when the lock came from the client's own Win+L
-                //   shortcut - and a self-triggered unlock would defeat it.
-                //
-                // Non-fatal like the other presentation requests: a malformed value is a newer
-                // client's idea of a parameter, not a broken peer.
-                append_capture_log("unlock: RequestRemoteUnlock received (value1=" +
-                                   std::to_string(event.value1) + " value2=" +
-                                   std::to_string(event.value2) + " flags=" +
-                                   std::to_string(event.flags) + ")");
-                // ★★★ THE RDP SESSION MUST BE STARTED BY THE CLIENT, NOT BY THE HOST.
-                //
-                // The first implementation ran `mstsc /v:127.0.0.1 /admin` right here, inside the
-                // host's session-1 worker. Windows refuses that outright - measured 2026-10-25:
-                //
-                //     远程桌面连接
-                //     计算机无法连接到远程计算机上的另一个控制台会话，
-                //     原因是你正在运行一个控制台会话。
-                //
-                // An RDP client cannot connect to the very console session that is running it, and
-                // the host worker *is* in the console session (SYSTEM, session 1). No amount of
-                // CreateProcessAsUser juggling changes that: the session, not the token, is what
-                // Windows checks.
-                //
-                // So the host's job here is limited to what only the host can do:
-                //   - report whether the PC is actually locked (otherwise there is nothing to do),
-                //   - tell the client what account to use, from the real user hive,
-                //   - hand back the unlock-state channel so the client can drive its own RDP client
-                //     and then run tscon.
-                //
-                // The client-side RDP integration is the long-term piece; until it exists the client
-                // shows the manual path (connect with an RDP client, then run _unlock-to-console.bat).
-                if (event.flags == 0 && event.value2 == 0 &&
-                    (event.value1 & remoe::protocol::kUnlockViaRdp) != 0) {
-                    const bool locked = remoe::SecureDesktop::input_desktop_is_secure();
-                    const auto identity = remoe::detect_account_identity();
-                    auto* transport = active_transport.load();
-                    if (!transport) return;
-                    const auto message = remoe::protocol::make_remote_unlock_state(
-                        locked ? remoe::protocol::RemoteUnlockState::Idle
-                               : remoe::protocol::RemoteUnlockState::Failed,
-                        locked ? remoe::protocol::RemoteUnlockDetail::None
-                               : remoe::protocol::RemoteUnlockDetail::NotLocked);
-                    transport->send_binary(std::span<const std::uint8_t>(
-                        reinterpret_cast<const std::uint8_t*>(&message), sizeof(message)));
-                    append_capture_log(
-                        std::string("unlock: reported locked=") + (locked ? "yes" : "no") +
-                        " suggested_user=" + identity.suggested_user +
-                        " (the RDP session itself must come from the client - a host cannot connect "
-                        "to its own console session)");
-                } else {
-                    append_capture_log("unlock: client sent a malformed unlock request");
-                }
-                return;
-            }
-            // ★ Queue it; the session loop injects. See the comment where
-            //   `pending_input` is declared: only ONE thread may be attached to a
-            //   desktop, and that thread is the session loop (it needs Winlogon for
-            //   Desktop Duplication while the PC is locked).
             if (!valid_header) {
                 std::cerr << "Invalid remote input event over WebRTC\n";
                 session_running = false;
                 handshake.changed.notify_all();
                 return;
             }
-            {
-                std::lock_guard lock(pending_input_mutex);
-                // Bounded: a fast client can outrun a slow frame, and pointer motion
-                // only needs the newest position. Dropping the oldest keeps latency
-                // low instead of growing a backlog that replays stale moves.
-                constexpr std::size_t kMaxQueuedInput = 512;
-                if (pending_input.size() >= kMaxQueuedInput) {
-                    pending_input.erase(pending_input.begin());
-                }
-                pending_input.push_back(event);
-            }
+            input_thread.dispatch_input([&](remoe::InputDesktopThread::State) {
+                if (!session_running) return;
+                const auto bounds = input_bounds.load();
+                if (!bounds.width || !bounds.height) return;
+                inject_input_event(event, bounds.left, bounds.top, bounds.width, bounds.height,
+                                   pressed_keys, pressed_buttons, injection_warning_shown);
+            });
             return;
         };
         control_callbacks.on_closed = [&] {
@@ -3759,9 +3457,17 @@ int run(const Options& options) {
                     }
                 } else if (first_registration) {
                     std::cout << "Host is online in the account device list\n";
+                    if (options.on_online) options.on_online();
                     first_registration = false;
                 } else {
                     std::cout << "Signaling reconnected\n";
+                }
+                if (released_silent_peer) {
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now() - *released_silent_peer).count();
+                    append_capture_log("[webrtc] host registered after silent peer release ms=" +
+                                       std::to_string(elapsed));
+                    released_silent_peer.reset();
                 }
                 std::cout << "Waiting for client (Ctrl+C to stop)\n" << std::flush;
             };
@@ -3865,13 +3571,12 @@ int run(const Options& options) {
         }
 
         // ── Codec negotiation ───────────────────────────────────────────────────────────────────
-        // Resolved here, before the encoder exists: the codec is baked into the encoder, into the
-        // SDP and into every packet that follows, so there is no later point at which it could be
-        // applied. A client that did not advertise kClientCodecSelection is not waited for at all —
-        // it keeps connecting with exactly the latency it had before this feature existed.
+        // The RTP codec is fixed by SDP. Independently negotiated VCHK frames go
+        // only over the data channel and are described by CodecSupport + StreamHeader.
 
         const bool codec_selection_supported =
             (request.flags & remoe::protocol::kClientCodecSelection) != 0;
+        const bool channel_codec = (request.flags & remoe::paired_wire::kClientChannelCodec) != 0;
         // Pre-negotiation default: the only codec every client of this protocol version can decode.
         std::uint32_t client_codec_mask = remoe::protocol::kCodecBitAv1;
         if (codec_selection_supported) {
@@ -3879,7 +3584,10 @@ int run(const Options& options) {
             handshake.changed.wait_for(lock, std::chrono::milliseconds(500),
                                        [&] { return handshake.codec_offer.has_value(); });
             if (handshake.codec_offer) {
-                client_codec_mask = *handshake.codec_offer;
+                client_codec_mask = channel_codec ? *handshake.codec_offer :
+                    (*handshake.codec_offer & remoe::protocol::kAllCodecBits);
+            } else if (channel_codec) {
+                client_codec_mask = 0;  // never infer an independent decoder from a missing report
             } else {
                 // It promised a capability and then did not use it. Rather than guessing which codec
                 // it wanted, assume it can decode whatever it was going to ask about.
@@ -3895,8 +3603,9 @@ int run(const Options& options) {
         for (const auto codec : host_encodable) {
             host_codec_mask |= remoe::protocol::codec_bit(remoe::codec_wire_value(codec));
         }
-        std::uint32_t chosen_wire =
-            remoe::protocol::choose_shared_codec(client_codec_mask, host_codec_mask);
+        const auto track_wire = remoe::codec_wire_value(control_channel->negotiated_video_codec());
+        const auto chosen_wire = remoe::paired_wire::stream_codec(
+            {paired_version, request.flags}, client_codec_mask, host_codec_mask, track_wire);
         std::optional<remoe::VideoCodec> chosen_codec =
             remoe::video_codec_from_wire(chosen_wire);
         if (!chosen_codec) {
@@ -3908,27 +3617,13 @@ int run(const Options& options) {
             control_channel->close();
             continue;
         }
-        // ★ Cross-check: the negotiation answers "which codec suits both sides", but the transport
-        // already answered "which codec is on the wire" — it picked from the peer's offer while the
-        // SDP and the RTP packetizer were being built, which is *before* this point. The two must
-        // agree. When they disagree the stream would be encoded as one codec and announced as
-        // another, which is precisely a black screen with a healthy session and no error anywhere.
-        //
-        // The transport wins on purpose: it is the one producing the bytes, and its choice is the
-        // only one the SDP and the packetizer can support.
-        const remoe::VideoCodec on_wire = control_channel->negotiated_video_codec();
-        if (on_wire != *chosen_codec) {
-            append_capture_log(
-                std::string("[codec] MISMATCH: transport sends ") +
-                std::string(remoe::codec_name(on_wire)) + " but negotiation chose " +
-                std::string(remoe::codec_name(*chosen_codec)) +
-                " — following the transport (SDP and packetizer are already built for it)");
-            std::cerr << "codec negotiation disagrees with the transport: on the wire "
-                      << remoe::codec_name(on_wire) << ", negotiation said "
-                      << remoe::codec_name(*chosen_codec) << '\n';
+        if (!channel_codec && chosen_wire !=
+            remoe::protocol::choose_shared_codec(client_codec_mask, host_codec_mask)) {
+            append_capture_log("[codec] MISMATCH: following negotiated RTP track");
+        } else if (channel_codec) {
+            append_capture_log("[codec] independent data channel; RTP track=" +
+                std::string(remoe::codec_name(control_channel->negotiated_video_codec())));
         }
-        chosen_codec = on_wire;
-        chosen_wire = remoe::codec_wire_value(on_wire);
 
         std::cout << "codec negotiation: client="
                   << remoe::protocol::codec_mask_summary(client_codec_mask) << " host="
@@ -4234,6 +3929,9 @@ int run(const Options& options) {
         // the backoff and the "still failing" logging in the recovery block.
         // Declared for every back end: the capture-recovery guard is shared.
         unsigned capture_failures = 0;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+        remoe::CaptureFastRetry fast_retry;
+#endif
         // When a frame was last captured successfully. Drives the
         // virtual-display starvation test: see kCaptureStarvedAfter. Seeded to
         // "now" so a session that has not yet produced a frame is not instantly
@@ -4314,7 +4012,123 @@ int run(const Options& options) {
         remoe::paired_encoder_recovery::Recovery encoder_recovery;
         std::string recovery_encoder_name;
         std::uint32_t recovery_codec_profile = 0;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+        // The SDR encoder and negotiated RTP track remain intact. Never send a PQ
+        // frame to them, even while the first HDR frame is being prepared.
+        bool hdr_pending = (request.flags & remoe::paired_wire::kClientHdr10) != 0;
+        const bool hdr_switch = (request.flags & remoe::paired_wire::kClientHdrSwitch) != 0;
+        std::uint32_t hdr_round = hdr_switch ? 1u : 0u;
+        bool hdr_offered = false;
+        std::unique_ptr<remoe::VideoEncoder> hdr_encoder;
+        struct StopHdrCapture {
+            std::unique_ptr<CaptureType>& source;
+            std::unique_ptr<remoe::VideoEncoder>& active;
+            ~StopHdrCapture() { if (active && source) source->end_hdr_capture(); }
+        } stop_hdr_capture{capture, hdr_encoder};
+        std::uint64_t hdr_frame = 0;
+        const auto send_hdr_control = [&](const remoe::paired_wire::HdrMessage& msg) {
+            return control_channel->send_binary(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(&msg), sizeof(msg)));
+        };
+        const auto send_hdr_stop = [&] {
+            remoe::paired_wire::HdrMessage stop;
+            stop.codecs = hdr_round << 16;
+            send_hdr_control(stop);
+        };
+        const auto restore_sdr = [&](const char* reason) {
+            if (!hdr_offered) return;
+            hdr_offered = false;
+            if (hdr_encoder) {
+                hdr_encoder->discard_input();
+                hdr_encoder.reset();
+                key_frame_requested = true;
+                if (capture) capture->end_hdr_capture();
+            }
+            send_hdr_stop();
+            append_capture_log(std::string("[hdr] SDR/RTP: ") + reason);
+        };
+        auto check_output_at = Clock::time_point{};
+        bool offered_on_hdr_output = false;
+        remoe::paired_hdr10::Recovery hdr_recovery;
+        const auto next_hdr_round = [&](bool new_target = true) {
+            if (new_target) hdr_recovery.reset();
+            if (!hdr_switch || hdr_round >= 0xffffu) return false;
+            hdr_upgrade.replace_display();
+            ++hdr_round;
+            hdr_frame = 0;
+            hdr_pending = true;
+            append_capture_log("[hdr] recheck display: round=" + std::to_string(hdr_round));
+            return true;
+        };
+        const auto offer_hdr = [&] {
+            hdr_pending = false;
+            const auto info = capture->color_info();
+            append_capture_log("[hdr] HDR check: DXGI=" + std::to_string(info.source) +
+                " snapshot=" + std::to_string(info.snapshot) +
+                " white_known=" + std::to_string(info.white_known) +
+                " inverse_white=" + std::to_string(info.inverse_white));
+            remoe::paired_wire::HdrMessage msg;
+            offered_on_hdr_output = capture->hdr10_output();
+            if (offered_on_hdr_output && !capture->cursor_compositing_enabled()) {
+                msg.codecs = remoe::nvenc_hdr10_mask(capture->device(), encoded_width, encoded_height);
+            }
+            msg.width = encoded_width;
+            msg.height = encoded_height;
+            msg.codecs |= hdr_round << 16;
+            if (!(msg.codecs & remoe::paired_wire::kHdrMask) || ((encoded_width | encoded_height) & 1u) ||
+                encoded_width > 8192 || encoded_height > 8192 || !hdr_upgrade.offer(msg)) {
+                append_capture_log(!offered_on_hdr_output ? "[hdr] SDR only: output not PQ" :
+                    capture->cursor_compositing_enabled() ? "[hdr] SDR only: system cursor" :
+                    "[hdr] SDR only: encoder or geometry unavailable");
+                send_hdr_stop();
+                return;
+            }
+            hdr_offered = send_hdr_control(msg);
+        };
+        const auto retry_hdr = [&](const char* reason) {
+            restore_sdr(reason);
+            if (hdr_switch) hdr_recovery.schedule(Clock::now());
+        };
+        const auto select_video_path = [&] {
+            if (hdr_recovery.take(Clock::now()) && !hdr_offered && !hdr_pending &&
+                next_hdr_round(false)) offer_hdr();
+            if (!hdr_offered) return;
+            const auto choice = hdr_upgrade.selection(encoded_width, encoded_height);
+            if (!choice || capture->cursor_compositing_enabled()) {
+                const bool retry = hdr_upgrade.retry_requested();
+                if (retry) {
+                    // A real Surface loss can recur on every foreground transition. The
+                    // client limits decoder retries separately; do not exhaust the host budget.
+                    hdr_recovery.reset();
+                    retry_hdr("client paused HDR");
+                } else restore_sdr("client, geometry or cursor mode changed");
+                return;
+            }
+            if (!*choice) return;
+            if (!control_channel->is_video_data_open()) {
+                restore_sdr("optional video channel unavailable");
+                return;
+            }
+            if (hdr_encoder) return;
+            const auto codec = *choice == remoe::protocol::kCodecBitAv1
+                ? remoe::VideoCodec::Av1 : remoe::VideoCodec::H265;
+            try {
+                hdr_encoder = remoe::create_nvenc_hdr10_encoder(codec, capture->device(),
+                    encoded_width, encoded_height, settings.fps, working_bitrate_bps,
+                    settings.rate_control, settings.quality);
+                capture->request_replay();
+                key_frame_requested = true;
+                append_capture_log(std::string("[hdr] selected P010 BT.2020 PQ limited: ") +
+                    std::string(remoe::codec_name(codec)));
+            } catch (const std::exception&) {
+                restore_sdr("10-bit encoder unavailable");
+            }
+        };
+#endif
         const auto encoder_failed = [&](const char* stage, const std::exception& error) {
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+            restore_sdr("encoder recovery");
+#endif
             if (encoder) {
                 recovery_encoder_name = encoder->name();
                 recovery_codec_profile = encoder->profile_level_id();
@@ -4382,6 +4196,11 @@ int run(const Options& options) {
         ensure_capture_target();
 
         while (g_running && session_running && control_channel->is_open()) {
+            if (link_liveness.expired(Clock::now())) {
+                released_silent_peer = Clock::now();
+                append_capture_log("[webrtc] confirmed paired heartbeat loss; releasing session");
+                break;
+            }
             if (encoder_recovery.pending()) {
                 if (!encoder_recovery.ready(Clock::now())) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -4628,7 +4447,9 @@ int run(const Options& options) {
                 const bool virtual_serving =
                     g_vdd_intent.known && !g_vdd_intent.device_name.empty();
                 const auto display_flags = remoe::paired::display_modes_flags(
-                    virtual_serving, physical_display_present());
+                    virtual_serving, physical_display_present(),
+                    options.manage_vdd && remoe::VirtualDisplayManager::can_manage() &&
+                        remoe::VirtualDisplayManager::installed());
                 const bool adjustable = (display_flags & remoe::protocol::kDisplayModesAdjustable) != 0;
                 std::vector<std::pair<std::uint32_t, std::uint32_t>> modes;
                 if (adjustable) {
@@ -4770,6 +4591,16 @@ int run(const Options& options) {
                         if (can_reconfigure_bitrate && decision->media_bitrate_bps != working_bitrate_bps) {
                             try {
                                 can_reconfigure_bitrate = encoder->reconfigure_bitrate(decision->media_bitrate_bps);
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                                if (hdr_encoder && can_reconfigure_bitrate) {
+                                    try {
+                                        if (!hdr_encoder->reconfigure_bitrate(decision->media_bitrate_bps))
+                                            restore_sdr("HDR bitrate reconfiguration unsupported");
+                                    } catch (const std::exception&) {
+                                        restore_sdr("HDR bitrate reconfiguration failed");
+                                    }
+                                }
+#endif
                             } catch (const std::exception& error) {
                                 can_reconfigure_bitrate = false;
                                 if (encoder_session_failed(error) && !encoder_failed("CBR reset", error)) throw;
@@ -4969,10 +4800,8 @@ int run(const Options& options) {
             //
             // The fix is deliberately narrow: catch the failure, rebuild the
             // capture in place, back off, and keep the session alive. The client
-            // simply keeps its last frame; input injection still works because
-            // it runs on the control thread and reads capture->left()/top()
-            // afresh for every event (so a rebuilt capture is picked up
-            // automatically once the rebuild succeeds).
+            // simply keeps its last frame; the input worker does not need a
+            // video frame to deliver an event to the current desktop.
             //
             // This guard now covers BOTH back ends, not just the CPU (GDI) host.
             // The DD host needs it just as much: the desktop-switch and
@@ -5012,6 +4841,9 @@ int run(const Options& options) {
             // has already applied the per-back-end binding it needs (cursor
             // compositing for GDI, use_device for DD) because those differ.
             const auto install_capture = [&](std::unique_ptr<CaptureType>& rebuilt) -> bool {
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                restore_sdr("display replaced");
+#endif
 
                 // ★ Compare the incoming geometry against what the *encoder* is
                 // sized for (encoded_source_*), not against the outgoing capture.
@@ -5036,6 +4868,7 @@ int run(const Options& options) {
                     rebuilt->left() != encoded_source_left || rebuilt->top() != encoded_source_top);
                 if (!geometry_changed) {
                     capture = std::move(rebuilt);
+                    input_bounds.store(current_bounds());
                     // Re-sync the watch against the capture that is now
                     // installed, so it does not re-trigger on the next frame.
                     encoded_source_width = capture->width();
@@ -5053,6 +4886,9 @@ int run(const Options& options) {
                     // switch they differ, and a log that names the wrong screen
                     // is worse than no log - it is how a wrong capture target
                     // would stay unnoticed.
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                    next_hdr_round(); // same size does not mean the same display
+#endif
                     append_capture_log("capture rebuilt: output=" +
                                        std::to_string(capture_output_index) + " size=" +
                                        std::to_string(capture->width()) + "x" +
@@ -5074,10 +4910,7 @@ int run(const Options& options) {
                 //      expect,
                 //   3. the texture the DD capture renders into.
                 //
-                // The input mapping needs no work: inject_input_event and the
-                // cursor push both read capture->left()/top()/width()/height()
-                // afresh on every use, so they pick up the swapped capture
-                // automatically.
+                // Publish updated input bounds when the new capture is installed.
                 //
                 // Order matters: capture is left in place until the new encoder
                 // exists, so a failure below leaves the session exactly as it was
@@ -5124,6 +4957,7 @@ int run(const Options& options) {
                 rebuilt->use_device(resized->device());
 #endif
                 capture = std::move(rebuilt);
+                input_bounds.store(current_bounds());
                 encoder = std::move(resized);
                 encoded_width = new_width;
                 encoded_height = new_height;
@@ -5162,6 +4996,9 @@ int run(const Options& options) {
                     return false;
                 }
                 key_frame_requested = true;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                next_hdr_round(); // after the new StreamHeader, before its first packet
+#endif
                 append_capture_log(
                     "capture resized: encoder now " +
                     std::to_string(encoded_width) + "x" +
@@ -5228,10 +5065,9 @@ int run(const Options& options) {
                     if (capture) capture->release_output();
                     try {
                         auto rebuilt = std::make_unique<CaptureType>(new_index);
-#if defined(REMOE_CPU_CAPTURE_HOST)
                         rebuilt->set_cursor_compositing_enabled(
                             capture->cursor_compositing_enabled());
-#else
+#if !defined(REMOE_CPU_CAPTURE_HOST)
                         rebuilt->use_device(encoder->device());
 #endif
                         capture_output_index = new_index;
@@ -5243,6 +5079,7 @@ int run(const Options& options) {
                             session_running = false;
                             break;
                         }
+
                         append_capture_log("display switch: now capturing " +
                                            narrow_for_log(new_name) + " (output=" +
                                            std::to_string(new_index) + ")");
@@ -5261,92 +5098,22 @@ int run(const Options& options) {
             // ★ Set by acquire() when the duplication is alive but the desktop
             // has not changed within the timeout. See the no_frame branch below.
             bool no_frame = false;
-            // ★★★ Secure-desktop follow (see secure_desktop.h).
-            //
-            // While the PC is locked, the input desktop is Winsta0\Winlogon and
-            // DuplicateOutput on this thread fails with E_ACCESSDENIED. Retrying that
-            // forever is what the phone saw as a frozen picture. Putting THIS thread
-            // on the desktop that owns the input queue makes the duplication succeed
-            // on the real lock screen.
-            //
-            // ★★★ ONE SWITCHER, NOT TWO. SetThreadDesktop is per thread, but the input
-            //   queue a desktop owns is shared, and two threads moving themselves
-            //   around it fight: measured 2026-10-23 18:16 as
-            //     "desktop=Default input_desktop=Winlogon" alternating every few
-            //   hundred milliseconds, with capture rebuilds in between. The visible
-            //   symptom was "the PIN caret is blinking, and the moment I touch the
-            //   keyboard the picture freezes" - the capture thread being dragged back
-            //   to Default by the injection thread's own follow call.
-            //
-            //   So only this thread touches the desktop, and it now also performs
-            //   the injection (see the drain below). The WebRTC thread just queues
-            //   what arrived - it never calls SetThreadDesktop.
+            // Capture follows independently. InputDesktopThread owns all input
+            // dispatch, key state and release across desktop changes.
             if (secure_desktop.follow_input_desktop()) {
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                restore_sdr("desktop changed");
+#endif
                 const std::string& note = secure_desktop.take_note();
                 if (!note.empty()) append_capture_log(note);
                 // A desktop switch invalidates any duplication held on the old one.
                 // Dropping it makes the next acquire() rebuild against Winlogon
                 // immediately instead of waiting out a retry cycle.
                 if (capture) capture->release_output();
+                key_frame_requested = true;
             }
 
-            // ★★★ Drain queued input HERE, immediately after following the desktop.
-            //
-            // This is the only point in the program where the calling thread is known
-            // to be on the desktop that owns the input queue. Injecting from the
-            // WebRTC thread meant two threads competing for one desktop and evicting
-            // each other, which is why every keystroke on the lock screen came back
-            // ERROR_ACCESS_DENIED with desktop=Default.
-            //
-            // Text goes first: a queued paste is a whole action and ordering it behind
-            // a burst of pointer moves is what the operator expects (they typed it
-            // last, but it is the thing they are waiting for).
-            {
-                std::vector<std::vector<std::uint8_t>> text;
-                std::vector<remoe::protocol::InputEvent> events;
-                {
-                    std::lock_guard lock(pending_input_mutex);
-                    text.swap(pending_text);
-                    events.swap(pending_input);
-                }
-                for (const auto& message : text) {
-                    if (message.size() < sizeof(remoe::protocol::TextInputHeader)) continue;
-                    remoe::protocol::TextInputHeader header;
-                    std::memcpy(&header, message.data(), sizeof(header));
-                    // *** An empty payload is VALID and must not be skipped: it is the only
-                    //     shape a "backspace on an empty type-in box" can take (backspaces > 0,
-                    //     payload_size == 0). The Android client keeps an invisible keep-alive
-                    //     character in its mirror field for exactly this (SystemInputEcho; see
-                    //     remoe-技术实现-当前落地.md section 22), and without this message the
-                    //     desktop never deletes while the phone still reports the delete.
-                    //
-                    //     This used to read payload_size == 0 || ..., which silently dropped
-                    //     every such message AFTER it had already passed the receive-side
-                    //     validation and been queued. That regression arrived with the
-                    //     "inject from the session loop" refactor (which the secure desktop
-                    //     needs); the old inline call site had no such guard. inject_text_input
-                    //     handles an empty payload correctly on its own: the backspaces are
-                    //     queued first and inputs.empty() is only true when backspaces is 0 too.
-                    //
-                    //     The length check stays: it is the only thing between a truncated
-                    //     message and a span that would read past the buffer.
-                    if (message.size() < sizeof(header) + header.payload_size) {
-                        continue;
-                    }
-                    inject_text_input(
-                        header,
-                        std::span<const std::uint8_t>(
-                            message.data() + sizeof(header), header.payload_size),
-                        injection_warning_shown, secure_desktop, virtual_keyboard,
-                        virtual_keyboard_tried);
-                }
-                for (const auto& event : events) {
-                    inject_input_event(event, capture->left(), capture->top(),
-                                       capture->width(), capture->height(), pressed_keys,
-                                       pressed_buttons, injection_warning_shown,
-                                       secure_desktop);
-                }
-            }
+            input_bounds.store(current_bounds());
 #if !defined(REMOE_CPU_CAPTURE_HOST)
             // Only resize the AV1 encoder, never the desktop. Do this at a normal
             // capture opportunity, after pacing, input and any explicit display switch.
@@ -5382,6 +5149,8 @@ int run(const Options& options) {
                             rebound->use_device(candidate->device());
                             capture = std::move(rebound);
                         }
+                        restore_sdr("coded size changed");
+                        next_hdr_round();
                         encoder = std::move(candidate);
                         encoded_width = size->width;
                         encoded_height = size->height;
@@ -5402,15 +5171,49 @@ int run(const Options& options) {
             // frame, so the pacer cannot silently drop it on queue overflow.
             // Skip only capture: control/display work above still runs. The
             // WebCodecs path keeps its frame IDs and existing send/drop checks.
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+            // DXGI factories can become stale while SDR duplication still works. Follow
+            // the selected display by name, never an old index that may now mean another screen.
+            if (hdr_switch && Clock::now() >= check_output_at) {
+                check_output_at = Clock::now() + std::chrono::seconds(1);
+                if (!capture->topology_current()) {
+                    try {
+                        for (const auto& output : remoe::enumerate_display_outputs()) {
+                            if (!output.attached || !output.has_monitor ||
+                                output.device_name != capture->device_name()) continue;
+                            restore_sdr("refresh display topology");
+                            capture->release_output();
+                            auto fresh = std::make_unique<CaptureType>(output.flat_index);
+                            if (fresh->device_name() != output.device_name || !fresh->topology_current()) break;
+                            fresh->set_cursor_compositing_enabled(capture->cursor_compositing_enabled());
+                            fresh->use_device(encoder->device());
+                            if (!install_capture(fresh)) { session_running = false; break; }
+                            capture_output_index = output.flat_index;
+                            break;
+                        }
+                    } catch (const std::exception&) {
+                        append_capture_log("[hdr] display refresh deferred");
+                    }
+                    if (!session_running) break;
+                } else if (!hdr_pending && capture->hdr10_output() != offered_on_hdr_output) {
+                    restore_sdr("monitor HDR mode changed");
+                    if (next_hdr_round()) offer_hdr();
+                }
+            }
+            remoe::DesktopCapture::Fault fault{};
+            select_video_path();
+            auto* const frame_encoder = hdr_encoder ? hdr_encoder.get() : encoder.get();
+#endif
             if (encoder_recovery.needs_key_frame() && !low_latency_video &&
                 control_channel->video_pacing_statistics().queued_packets != 0) continue;
             try {
 #if defined(REMOE_CPU_CAPTURE_HOST)
                 capture_ready = capture->acquire(std::chrono::milliseconds(100), no_frame);
 #else
-                capture_ready = capture->acquire(encoder->input_texture(), encoded_width,
+                capture_ready = capture->acquire(frame_encoder->input_texture(), encoded_width,
                                                  encoded_height, std::chrono::milliseconds(100),
                                                  no_frame);
+                fault = capture->last_fault();
                 if (capture_ready && capture->take_recovered()) key_frame_requested = true;
 #endif
                 if (no_frame) {
@@ -5454,7 +5257,7 @@ int run(const Options& options) {
                     // not.
 #if !defined(REMOE_CPU_CAPTURE_HOST)
                     // input_texture() already imported an encode surface, even on a DD timeout.
-                    encoder->discard_input();
+                    frame_encoder->discard_input();
 #endif
                     continue;
                 }
@@ -5502,13 +5305,18 @@ int run(const Options& options) {
             if (!capture_ready) {
 #if !defined(REMOE_CPU_CAPTURE_HOST)
                 // A lost device invalidates both duplication and the encoder texture.
+                if (hdr_encoder) {
+                    if (fault.stage) append_capture_log(std::string("[hdr] ") + fault.stage +
+                        " hr=" + std::to_string(fault.status));
+                    retry_hdr("HDR capture failed");
+                    continue;
+                }
                 if (FAILED(capture->device()->GetDeviceRemovedReason())) {
                     const std::runtime_error removed("D3D11 device removed during capture");
                     if (!encoder_failed("capture device", removed)) throw removed;
                     continue;
                 }
 #endif
-                ++capture_failures;
 #if !defined(REMOE_CPU_CAPTURE_HOST)
                 // Release the encoder's input texture back to its pool. The DD
                 // encoder owns the texture the capture renders into; leaving it
@@ -5516,7 +5324,21 @@ int run(const Options& options) {
                 // (The CPU encoder used by the GDI host has no such pool and no
                 // discard_input(); it is not a VideoEncoder subclass.)
                 encoder->discard_input();
+                const auto failure_time = Clock::now();
+                const bool same_output = capture->width() == encoded_source_width &&
+                    capture->height() == encoded_source_height && capture->left() == encoded_source_left &&
+                    capture->top() == encoded_source_top;
+                const bool quick = fast_retry.try_next_frame(failure_time, same_output,
+                    capture_failures != 0 || failure_time < capture_rebuild_hold_until,
+                    fault.stage != nullptr);
+                if (fault.stage && (capture_failures == 0 ||
+                    (capture_failures + 1) % kCaptureFailureLogEveryN == 0)) {
+                    append_capture_log(std::string("capture fault: ") + fault.stage +
+                        " hr=" + std::to_string(fault.status) + (quick ? " retry=next-frame" : " retry=full"));
+                }
+                if (quick) continue;  // next iteration still obeys frame_interval and pacing
 #endif
+                ++capture_failures;
                 // Exponential backoff, capped at kMaxCaptureBackoff. The loop
                 // keeps pacing itself so control-channel traffic (including the
                 // key-frame request that follows a successful rebuild) keeps
@@ -5682,9 +5504,15 @@ int run(const Options& options) {
                         static_cast<std::size_t>(capture->buffer_stride()) * capture->height()),
                     capture->width(), capture->height(), capture->stride(), force_key_frame);
 #else
-                packets = encoder->encode(force_key_frame);
+                packets = frame_encoder->encode(force_key_frame);
 #endif
             } catch (const std::exception& error) {
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                if (hdr_encoder) {
+                    retry_hdr("HDR encode failed");
+                    continue;
+                }
+#endif
                 if (!encoder_session_failed(error) || !encoder_failed("frame submission", error)) throw;
                 continue;
             }
@@ -5704,6 +5532,25 @@ int run(const Options& options) {
             bool failed = false;
             for (const auto& packet : packets) {
                 if (!encoder_recovery.can_send(packet.key_frame)) continue;
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                if (hdr_encoder) {
+                    const auto flags = remoe::paired_wire::kFrameHdr10 |
+                        (hdr_encoder->codec() == remoe::VideoCodec::H265 ? remoe::paired_wire::kFrameHdrHevc : 0u);
+                    const auto sequence = hdr_switch
+                        ? remoe::paired_wire::hdr_sequence(hdr_round, static_cast<std::uint32_t>(hdr_frame))
+                        : hdr_frame;
+                    if ((hdr_switch && hdr_frame > 0xffffffffull) ||
+                        (!hdr_frame && !packet.key_frame) || packet.data.size() > 8u * 1024u * 1024u ||
+                        send_webcodecs_packet(*control_channel, packet, sequence,
+                            static_cast<std::uint64_t>(timestamp), low_latency_buffer_limit, flags)
+                            != VideoSendResult::Sent) {
+                        retry_hdr("HDR frame skipped or send failed");
+                        break; // never forward a queued HDR packet to RTP
+                    }
+                    ++hdr_frame;
+                    continue;
+                }
+#endif
                 const auto result = low_latency_video
                     ? send_webcodecs_packet(*control_channel, packet, frame_number++,
                           static_cast<std::uint64_t>(timestamp), low_latency_buffer_limit)
@@ -5717,6 +5564,9 @@ int run(const Options& options) {
                 } else if (encoder_recovery.sent(packet.key_frame)) {
                     append_capture_log("encoder recovered: sent replacement key frame in existing session");
                 }
+#if !defined(REMOE_CPU_CAPTURE_HOST)
+                if (hdr_pending && result == VideoSendResult::Sent) offer_hdr();
+#endif
             }
             if (failed) {
                 session_running = false;
@@ -5772,10 +5622,7 @@ int run(const Options& options) {
             std::lock_guard lock(adaptive_controller_mutex);
             adaptive_controller.reset();
         }
-        {
-            std::lock_guard lock(input_mutex);
-            release_remote_inputs(pressed_keys, pressed_buttons, secure_desktop);
-        }
+        // The session input worker releases held keys when its scope ends.
         try {
             if (encoder) encoder->drain();
         } catch (const std::exception& error) {
@@ -5954,6 +5801,33 @@ int run_panel_host() {
 #endif
 
 int main(int argc, char** argv) {
+    // No arguments: the interactive Host, never a service worker or an updater.
+    if (argc == 1) {
+        if (remoe::is_running_as_local_system()) return 1;
+        DWORD owner{};
+        if (GetConsoleProcessList(&owner, 1) == 1 && owner == GetCurrentProcessId()) {
+            if (HWND console = GetConsoleWindow()) ShowWindow(console, SW_HIDE);
+        }
+        try {
+            const int child = relaunch_as_admin_if_requested(true);
+            if (child >= 0) return child;
+            return remoe::host_setup::show([](const remoe::host_setup::Preferences& p,
+                                              const std::function<void()>& online) {
+                if (!remoe::foreground_host_allowed()) return 1;
+                Options options;
+                options.signaling_url = remoe::host_setup::wire_address(p);
+                options.manage_vdd = p.manage;
+#if defined(REMOE_ENABLE_SYSTEM_AUDIO)
+                options.enable_system_audio = p.audio;
+#endif
+                options.on_online = online;
+                return run(options);
+            }, g_running);
+        } catch (...) {
+            MessageBoxW(nullptr, L"未打开主机设置。请确认 Windows 管理员授权。", L"remoe", MB_ICONINFORMATION);
+            return 1;
+        }
+    }
 #if defined(REMOE_HOST_PANEL)
     if (has_argument(argc, argv, "--settings")) {
         if (argc != 2 || std::string_view(argv[1]) != "--settings") return 1;

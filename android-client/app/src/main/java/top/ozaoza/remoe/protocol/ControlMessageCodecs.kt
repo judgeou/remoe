@@ -213,6 +213,9 @@ object ClockSyncCodec {
 
 object InputEventCodec {
     fun encode(value: RemoteInputEvent): ByteArray {
+        if (value.type == InputType.REQUEST_REMOTE_UNLOCK) {
+            throw ProtocolException("remote unlock requests are retired")
+        }
         validate(value)
         return littleEndianBuffer(Protocol.INPUT_EVENT_SIZE).apply {
             putInt(Protocol.INPUT_MAGIC)
@@ -291,15 +294,11 @@ object InputEventCodec {
             InputType.REQUEST_CLIPBOARD_HISTORY ->
                 value.flags == 0 && value.value2 == 0 &&
                     (value.value1 == 0 || value.value1 == 1)
-            // ★ 0.7.46: outbound-only, and the SAME lesson a fourth time — `encode()` validates on
-            // the way out, so answering `false` here would stop the client from ever asking for an
-            // unlock. value1 is a method bitmask (only UNLOCK_VIA_RDP today); value2 reserved.
+            // A retired request remains decodable; encode() rejects it before validation.
             InputType.REQUEST_REMOTE_UNLOCK ->
                 value.flags == 0 && value.value2 == 0 &&
                     value.value1 and InputType.UNLOCK_VIA_RDP.inv() == 0 &&
                     value.value1 != 0
-            // ★ 0.7.47: the credential is NOT an InputType (it has its own magic). See
-            //   UnlockCredentialCodec - sending it as type 22 was the bug fixed on 2026-10-25.
         }
         if (!valid) throw ProtocolException("invalid input event fields or reserved flags")
     }
@@ -369,82 +368,6 @@ object TextInputCodec {
             putInt(payload.size)
             putUnsignedInt(sequence)
             put(payload)
-        }.array()
-    }
-}
-
-/**
- * Client → Host: the Windows account password the Host uses for the RDP unlock.
- *
- * Wire shape: a dedicated header with magic [Protocol.UNLOCK_CREDENTIAL_MAGIC], followed by the
- * body `UTF-8("user") 0x00 UTF-8("password")`. The NUL separator is unambiguous because neither a
- * user name nor a password may contain U+0000.
- *
- * ★★★ THIS IS **NOT** AN InputEvent, and getting that wrong broke the feature on 2026-10-25.
- *   The first version wrapped the body in an InputEvent header with `type = 22`; the Host had no
- *   such type (the credential was deliberately moved to its own magic so that a credential can
- *   never be applied to the wrong request), so it fell through every branch and was silently
- *   dropped. The phone logged `sendRequestRemoteUnlock sent=true` and the Host logged nothing at
- *   all - the classic "it was sent, it never arrived" that cost most of a round.
- *
- *   Host side, for reference: `UnlockCredentialHeader` = magic, version, header_size, payload_size,
- *   sequence (20 bytes), decoded in main.cpp's `on_binary` by matching the magic.
- *
- * ★ Security notes that matter for anyone editing this:
- *   - the body travels over the DTLS-encrypted control DataChannel, like all control traffic;
- *   - the Host never logs it and never echoes it back;
- *   - this class deliberately does **not** keep a `toString()`-visible copy: the caller passes a
- *     String it already holds, and nothing here caches it.
- *
- * ★★ This is a real trade-off, and it belongs to the user: the Host stores the password
- * DPAPI-protected at machine scope, which means anything running as SYSTEM/Administrator on that
- * machine can recover it. That is what "unlock with nobody at the PC" costs. The alternative is
- * unlocking by hand from an RDP client, which stores nothing.
- */
-object UnlockCredentialCodec {
-    /** `user\0password`, encoded as UTF-8. */
-    fun encodeBody(user: String, password: String): ByteArray {
-        if (user.isEmpty() || password.isEmpty()) {
-            throw ProtocolException("unlock credential requires both user and password")
-        }
-        if (user.contains('\u0000') || password.contains('\u0000')) {
-            throw ProtocolException("unlock credential must not contain NUL")
-        }
-        val userBytes = encodeUtf8(user)
-        val passwordBytes = encodeUtf8(password)
-        val total = userBytes.size + 1 + passwordBytes.size
-        if (total > Protocol.MAX_UNLOCK_CREDENTIAL_SIZE) {
-            throw ProtocolException("unlock credential exceeds ${Protocol.MAX_UNLOCK_CREDENTIAL_SIZE} bytes")
-        }
-        return ByteArray(total).also { out ->
-            userBytes.copyInto(out, 0)
-            out[userBytes.size] = 0
-            passwordBytes.copyInto(out, userBytes.size + 1)
-        }
-    }
-
-    /**
-     * Full wire message: the `UNLC` header plus the body.
-     *
-     * Layout (little endian):
-     * ```
-     *   u32 magic       = 0x434C4E55 ("UNLC")
-     *   u16 version
-     *   u16 headerSize  = 20
-     *   u32 payloadSize
-     *   u32 sequence
-     *   ... body
-     * ```
-     */
-    fun encode(user: String, password: String, sequence: UInt): ByteArray {
-        val body = encodeBody(user, password)
-        return littleEndianBuffer(Protocol.UNLOCK_CREDENTIAL_HEADER_SIZE + body.size).apply {
-            putInt(Protocol.UNLOCK_CREDENTIAL_MAGIC)
-            putUnsignedShort(Protocol.VERSION)
-            putUnsignedShort(Protocol.UNLOCK_CREDENTIAL_HEADER_SIZE)
-            putInt(body.size)
-            putUnsignedInt(sequence)
-            put(body)
         }.array()
     }
 }

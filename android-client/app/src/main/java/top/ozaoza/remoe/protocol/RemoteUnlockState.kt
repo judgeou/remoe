@@ -1,12 +1,6 @@
 package top.ozaoza.remoe.protocol
 
-/**
- * Host → Client: how a remote unlock attempt is going (Host 0.8.21+).
- *
- * Carried in a [RemoteUnlockStateHeader] binary message (magic `ULRS`). Kept as its own enum rather
- * than reusing [InputType] because the values are *states*, not requests — a state can be reported
- * many times per attempt and never causes an action.
- */
+/** State values in an old Host's retired remote-unlock progress frame (`ULRS`). */
 enum class RemoteUnlockState(val wireValue: Int) {
     IDLE(0),
     STARTING(1),
@@ -24,13 +18,7 @@ enum class RemoteUnlockState(val wireValue: Int) {
     }
 }
 
-/**
- * Why an attempt failed, so the client can say something specific.
- *
- * ★ The `wireValue` is what the Host sends; the `DETAIL_*` names exist on the enum itself so
- *   `when` expressions in the UI read naturally. They are properties, not separate constants, so
- *   there is exactly one list to keep in sync with the Host's `RemoteUnlockDetail`.
- */
+/** Detail values in a legacy `ULRS` progress report. */
 enum class RemoteUnlockDetail(val wireValue: Int) {
     NONE(0),
     NO_CREDENTIAL(1),

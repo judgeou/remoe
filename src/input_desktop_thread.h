@@ -53,6 +53,15 @@ public:
         changed_.notify_one();
         done.get();
     }
+    // Never queue a rejected event for the next desktop. run() refreshes the
+    // attachment first and waits until the callback has returned.
+    template <typename Fn>
+    void dispatch_input(Fn&& fn) {
+        run([&](State desktop) {
+            if (desktop.available) fn(desktop);
+        });
+    }
+
 private:
     static std::wstring name(HDESK desktop) {
         wchar_t value[256]{};

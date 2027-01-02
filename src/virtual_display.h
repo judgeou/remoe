@@ -7,7 +7,8 @@
 namespace remoe {
 
 // Presence of a usable display, and control over the MikeTheTech virtual
-// display driver (VDD, device instance ROOT\DISPLAY\0003).
+// display driver (VDD). Device instance numbers are assigned by Windows and
+// are not part of the driver identity.
 //
 // Why this exists
 // ---------------
@@ -38,10 +39,6 @@ namespace remoe {
 //     motivates the CCD approach described in the design notes.
 class VirtualDisplayManager {
 public:
-    // Device instance of the virtual display driver to manage. Fixed to 0003
-    // because that is where MikeTheTech's VDD enumerates on this machine.
-    static constexpr const wchar_t* kVirtualDisplayInstance = L"ROOT\\DISPLAY\\0003";
-
     // How many display outputs a person could actually look at right now.
     //
     // Counts DXGI outputs that are both attached AND carrying a monitor device.
@@ -62,19 +59,21 @@ public:
     // other screen. See DisplayOutput::has_monitor.
     [[nodiscard]] static std::uint32_t usable_display_count();
 
-    // True when the virtual display device is present and started.
+    // True when exactly one present Display-class Root device matches the supported
+    // hardware ID and manufacturer, even if stopped. This does not test elevation
+    // or install anything. Missing, duplicate, or ambiguous identities are unavailable.
+    [[nodiscard]] static bool installed();
+
+    // True when the uniquely identified device is started.
     [[nodiscard]] static bool virtual_display_present();
 
     // True when the process token is elevated. Only an elevated process can
     // change the device state.
     [[nodiscard]] static bool can_manage();
 
-    // Start the virtual display. Returns true when the device is up afterwards.
-    // `error` receives a human-readable reason on failure. Never throws.
+    // Start or stop the unique supported virtual display. Success requires a known
+    // device state matching the request. `error` receives a reason on failure.
     static bool enable(std::string& error);
-
-    // Stop the virtual display. Returns true when the device is down afterwards.
-    // Never throws.
     static bool disable(std::string& error);
 
     // Prints every display-class device SetupAPI reports, with its instance id

@@ -135,6 +135,10 @@ class VideoSettingsStore(context: Context) {
         get() = preferences.getBoolean("dynamic_resolution", false)
         set(value) { preferences.edit { putBoolean("dynamic_resolution", value) } }
 
+    var autoHdr10: Boolean
+        get() = preferences.getBoolean("auto_hdr10", false)
+        set(value) { preferences.edit { putBoolean("auto_hdr10", value) } }
+
     fun load(): VideoConnectionSettings = runCatching {
         VideoConnectionSettings(
             fps = preferences.getInt(KEY_FPS, 60),

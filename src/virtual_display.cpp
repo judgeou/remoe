@@ -1,97 +1,100 @@
 #include "virtual_display.h"
 
 #include "display_enum.h"
+#include "virtual_display_identity.h"
 
 #include <Windows.h>
 #include <SetupAPI.h>
 #include <cfgmgr32.h>
 #include <devguid.h>
 
-#include <cwchar>
+#include <iterator>
 #include <ostream>
 #include <string>
+#include <string_view>
 
 namespace remoe {
 namespace {
 
-// Enumerates the display class and reports whether any instance id matches
-// `predicate`.
-//
-// ★ The class GUID must be passed explicitly. An earlier revision called
-// SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES|DIGCF_PRESENT),
-// which documents null as "use the default" but in practice returned an empty
-// set on this machine: every presence check then reported "no display at all",
-// so --manage-vdd believed the virtual display was already down and a headless
-// desktop was never brought up. Enumerating by GUID_DEVCLASS_DISPLAY is the
-// documented form and actually works.
-template <typename Predicate>
-bool any_display_device(Predicate predicate, bool require_started) {
-    HDEVINFO devices = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr,
-                                            DIGCF_PRESENT);
-    if (devices == INVALID_HANDLE_VALUE) return false;
+using detail::VddDiscovery;
+using detail::VddMatch;
+using detail::VddState;
 
-    SP_DEVINFO_DATA info{};
-    info.cbSize = sizeof(info);
-    bool found = false;
-    for (DWORD index = 0; SetupDiEnumDeviceInfo(devices, index, &info); ++index) {
-        if (require_started) {
-            ULONG status = 0;
-            ULONG problem = 0;
-            if (CM_Get_DevNode_Status(&status, &problem, info.DevInst, 0) != CR_SUCCESS) {
-                continue;
-            }
-            if ((status & DN_STARTED) == 0) continue;
-        }
+struct RootDisplayDevices {
+    // DIGCF_PRESENT retains disabled devnodes but excludes disconnected ghosts.
+    const HDEVINFO handle = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, L"ROOT", nullptr,
+                                                 DIGCF_PRESENT);
 
-        wchar_t instance[MAX_DEVICE_ID_LEN]{};
-        if (CM_Get_Device_IDW(info.DevInst, instance,
-                              static_cast<ULONG>(std::size(instance)), 0) != CR_SUCCESS) {
-            continue;
-        }
-        if (predicate(instance)) {
-            found = true;
-            break;
-        }
+    RootDisplayDevices() = default;
+    RootDisplayDevices(const RootDisplayDevices&) = delete;
+    RootDisplayDevices& operator=(const RootDisplayDevices&) = delete;
+    ~RootDisplayDevices() {
+        if (handle != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(handle);
     }
-    SetupDiDestroyDeviceInfoList(devices);
-    return found;
+};
+
+// Size and type refer to the raw property (including its NUL terminators).
+// An empty result means unreadable, wrong type, or a size that could not be trusted.
+std::wstring read_device_string_property(HDEVINFO set, SP_DEVINFO_DATA& device,
+                                         DWORD property, DWORD expected_type) {
+    DWORD required = 0;
+    if (SetupDiGetDeviceRegistryPropertyW(set, &device, property, nullptr, nullptr, 0,
+                                         &required) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        required == 0 || required % sizeof(wchar_t) != 0) {
+        return {};
+    }
+
+    std::wstring value(required / sizeof(wchar_t), L'\0');
+    DWORD type = 0;
+    DWORD actual = 0;
+    if (!SetupDiGetDeviceRegistryPropertyW(set, &device, property, &type,
+                                          reinterpret_cast<PBYTE>(value.data()), required,
+                                          &actual) ||
+        type != expected_type || actual == 0 || actual > required ||
+        actual % sizeof(wchar_t) != 0) {
+        return {};
+    }
+    value.resize(actual / sizeof(wchar_t));
+    return value;
 }
 
-// Locates the managed virtual display devnode in the display class.
-//
-// On success `set` and `info` describe it and the CALLER OWNS `set`: it must
-// call SetupDiDestroyDeviceInfoList(set). On failure `set` is
-// INVALID_HANDLE_VALUE and nothing needs releasing.
-//
-// ★ The instance id is matched in full (with the same "ends here, or starts a
-// further \segment" rule as virtual_display_present) rather than by prefix:
-// this machine carries three more software display adapters (Parsec, Oray,
-// Meta), and a bare ROOT\DISPLAY\ prefix would match whichever enumerates
-// first - which used to make the host believe the virtual display was already
-// up, and disable the wrong device.
-bool find_virtual_display(HDEVINFO& set, SP_DEVINFO_DATA& info) {
-    set = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
-    if (set == INVALID_HANDLE_VALUE) return false;
+// Keep the SP_DEVINFO_DATA from the set used to prove uniqueness: the operation
+// must target that exact devnode, not a second lookup or the first match.
+VddDiscovery find_virtual_display(HDEVINFO set, SP_DEVINFO_DATA& selected) {
+    if (set == INVALID_HANDLE_VALUE) return VddDiscovery::Ambiguous;
 
-    info = SP_DEVINFO_DATA{};
-    info.cbSize = sizeof(info);
-    for (DWORD index = 0; SetupDiEnumDeviceInfo(set, index, &info); ++index) {
+    auto discovery = VddDiscovery::Missing;
+    for (DWORD index = 0;; ++index) {
+        SP_DEVINFO_DATA info{};
+        info.cbSize = sizeof(info);
+        if (!SetupDiEnumDeviceInfo(set, index, &info)) {
+            return GetLastError() == ERROR_NO_MORE_ITEMS ? discovery : VddDiscovery::Ambiguous;
+        }
+        if (!IsEqualGUID(info.ClassGuid, GUID_DEVCLASS_DISPLAY)) continue;
+
         wchar_t instance[MAX_DEVICE_ID_LEN]{};
-        if (CM_Get_Device_IDW(info.DevInst, instance,
-                              static_cast<ULONG>(std::size(instance)), 0) != CR_SUCCESS) {
-            continue;
-        }
-        const std::size_t length = std::wcslen(VirtualDisplayManager::kVirtualDisplayInstance);
-        if (_wcsnicmp(instance, VirtualDisplayManager::kVirtualDisplayInstance, length) != 0) {
-            continue;
-        }
-        const wchar_t next = instance[length];
-        if (next == L'\0' || next == L'\\') return true;
+        const auto instance_id =
+            CM_Get_Device_IDW(info.DevInst, instance,
+                             static_cast<ULONG>(std::size(instance)), 0) == CR_SUCCESS
+                ? std::wstring_view(instance) : std::wstring_view{};
+        const auto hardware_ids = read_device_string_property(set, info, SPDRP_HARDWAREID,
+                                                              REG_MULTI_SZ);
+        const auto manufacturer = read_device_string_property(set, info, SPDRP_MFG, REG_SZ);
+        const auto match = detail::vdd_device_match(true, instance_id, hardware_ids, manufacturer);
+        if (discovery == VddDiscovery::Missing && match == VddMatch::Yes) selected = info;
+        discovery = detail::observe_vdd_match(discovery, match);
+        if (discovery == VddDiscovery::Ambiguous) return discovery;
     }
+}
 
-    SetupDiDestroyDeviceInfoList(set);
-    set = INVALID_HANDLE_VALUE;
-    return false;
+VddState read_device_state(const SP_DEVINFO_DATA& info) {
+    ULONG status = 0;
+    ULONG problem = 0;
+    if (CM_Get_DevNode_Status(&status, &problem, info.DevInst, 0) != CR_SUCCESS) {
+        return VddState::Unknown;
+    }
+    return (status & DN_STARTED) != 0 ? VddState::Started : VddState::Stopped;
 }
 
 // Enables or disables the device through the class installer - the same call
@@ -109,11 +112,10 @@ bool find_virtual_display(HDEVINFO& set, SP_DEVINFO_DATA& info) {
 //     call is synchronous, in process, and returns when the PnP manager is
 //     done with the request.
 //
-//   * pnputil refused to touch that state ("/enable-device ROOT\DISPLAY\0003"
-//     -> 1167, in 0.4s), while SetClassInstallParams + CallClassInstaller took
-//     the same device from problem=22 to started=True / problem=0 in one step
-//     and left pnputil working again afterwards. SetupAPI is the stronger of
-//     the two on this machine; there is no reason to keep the weaker one.
+//   * pnputil refused to touch that state (error 1167, in 0.4s), while
+//     SetClassInstallParams + CallClassInstaller took the same device from
+//     problem=22 to started=True / problem=0 in one step and left pnputil
+//     working again afterwards.
 //
 //   * It also removes three variables the subprocess route introduced for no
 //     benefit: the PATH lookup (lpApplicationName was null), the console
@@ -124,10 +126,32 @@ bool find_virtual_display(HDEVINFO& set, SP_DEVINFO_DATA& info) {
 // current hardware profile only, and the intent here is a real device
 // start/stop, not a per-profile override.
 bool set_device_state(bool enable, std::string& error) {
-    HDEVINFO set = INVALID_HANDLE_VALUE;
+    const RootDisplayDevices devices;
+    const HDEVINFO set = devices.handle;
     SP_DEVINFO_DATA info{};
-    if (!find_virtual_display(set, info)) {
-        error = "the virtual display was not found in the display class";
+    switch (find_virtual_display(set, info)) {
+    case VddDiscovery::Missing:
+        error = "no supported MikeTheTech virtual display was found";
+        return false;
+    case VddDiscovery::Multiple:
+        error = "multiple supported MikeTheTech virtual displays were found";
+        return false;
+    case VddDiscovery::Ambiguous:
+        error = "could not uniquely identify the virtual display (device or property query failed)";
+        return false;
+    case VddDiscovery::Unique:
+        break;
+    }
+
+    const auto state = read_device_state(info);
+    if (state == VddState::Unknown) {
+        error = "could not read the state of the virtual display";
+        return false;
+    }
+    if (detail::vdd_state_satisfies(state, enable)) return true;
+    if (!VirtualDisplayManager::can_manage()) {
+        error = "changing the virtual display state needs administrator rights "
+                "(start the host with --admin)";
         return false;
     }
 
@@ -142,24 +166,32 @@ bool set_device_state(bool enable, std::string& error) {
     params.Scope = DICS_FLAG_GLOBAL;
     params.HwProfile = 0;
 
-    bool ok = false;
     if (!SetupDiSetClassInstallParamsW(
             set, &info, reinterpret_cast<PSP_CLASSINSTALL_HEADER>(&params),
             sizeof(params))) {
         error = "SetupDiSetClassInstallParams failed, Win32 error " +
                 std::to_string(GetLastError());
-    } else if (!SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, &info)) {
-        // ERROR_ACCESS_DENIED (5) here just means the process is not elevated;
-        // callers check can_manage() first, so anything reaching this line is a
-        // real failure and worth naming.
+        return false;
+    }
+    if (!SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, &info)) {
         error = "SetupDiCallClassInstaller failed, Win32 error " +
                 std::to_string(GetLastError());
-    } else {
-        ok = true;
+        return false;
     }
 
-    SetupDiDestroyDeviceInfoList(set);
-    return ok;
+    // Do not wait on the session loop or treat a failed query as "disabled".
+    // The caller handles topology settling; verify the same devnode here.
+    const auto after = read_device_state(info);
+    if (after == VddState::Unknown) {
+        error = "could not verify the virtual display state after the device change";
+        return false;
+    }
+    if (!detail::vdd_state_satisfies(after, enable)) {
+        error = enable ? "the virtual display did not start after the device change"
+                       : "the virtual display did not stop after the device change";
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -214,30 +246,17 @@ std::uint32_t VirtualDisplayManager::usable_display_count() {
     return count;
 }
 
+bool VirtualDisplayManager::installed() {
+    const RootDisplayDevices devices;
+    SP_DEVINFO_DATA info{};
+    return find_virtual_display(devices.handle, info) == VddDiscovery::Unique;
+}
+
 bool VirtualDisplayManager::virtual_display_present() {
-    // Match the managed instance, not "any ROOT\DISPLAY\ device".
-    //
-    // A bare prefix match on ROOT\DISPLAY\ was wrong on machines that carry
-    // several software display adapters (Parsec / Oray / Meta all install one,
-    // and this machine currently enumerates ROOT\DISPLAY\0000..0002 in addition
-    // to the managed 0003). Any of those matching made this report "the virtual
-    // display is already up", so the host never started the one it actually
-    // captures - a headless desktop was never brought up.
-    //
-    // Compare the full instance id instead, folding case and allowing a driver
-    // that appends a further \... segment. Device instance ids are case
-    // insensitive, hence the wide _wcsicmp-style comparison below.
-    return any_display_device(
-        [](const wchar_t* instance) {
-            const std::size_t length = std::wcslen(kVirtualDisplayInstance);
-            if (_wcsnicmp(instance, kVirtualDisplayInstance, length) != 0) return false;
-            // Either the id ends right there, or the next character starts a
-            // further segment (ROOT\DISPLAY\0003\...). Anything else - 00030 - is
-            // a different device.
-            const wchar_t next = instance[length];
-            return next == L'\0' || next == L'\\';
-        },
-        /*require_started=*/true);
+    const RootDisplayDevices devices;
+    SP_DEVINFO_DATA info{};
+    return find_virtual_display(devices.handle, info) == VddDiscovery::Unique &&
+           detail::vdd_state_satisfies(read_device_state(info), /*enable=*/true);
 }
 
 bool VirtualDisplayManager::can_manage() {
@@ -252,41 +271,11 @@ bool VirtualDisplayManager::can_manage() {
 }
 
 bool VirtualDisplayManager::enable(std::string& error) {
-    if (virtual_display_present()) return true;
-    if (!can_manage()) {
-        error = "enabling the virtual display needs administrator rights "
-                "(start the host with --admin)";
-        return false;
-    }
-    if (!set_device_state(/*enable=*/true, error)) {
-        return false;
-    }
-    // ★ No Sleep and no timeout here. This runs on the session loop, so a
-    // settle delay is a frame freeze of exactly that length, and the previous
-    // subprocess version's cap was a freeze too - just a shorter, unbounded-
-    // outcome one. The class installer returns when the device is started; the
-    // caller still waits kVirtualDisplaySettleAfter between device actions and
-    // re-reads the state on its next poll, which is where "did it come up"
-    // belongs.
-    if (!virtual_display_present()) {
-        error = "the virtual display did not come up after the device change";
-        return false;
-    }
-    return true;
+    return set_device_state(/*enable=*/true, error);
 }
 
 bool VirtualDisplayManager::disable(std::string& error) {
-    if (!virtual_display_present()) return true;
-    if (!can_manage()) {
-        error = "disabling the virtual display needs administrator rights "
-                "(start the host with --admin)";
-        return false;
-    }
-    if (!set_device_state(/*enable=*/false, error)) {
-        return false;
-    }
-    // No Sleep here either; see enable().
-    return !virtual_display_present();
+    return set_device_state(/*enable=*/false, error);
 }
 
 VirtualDisplayManager::DisplayAction VirtualDisplayManager::decide_action(

@@ -1,6 +1,7 @@
 #include "video_encoder.h"
 
 #include "NvEncoder/NvEncoderD3D11.h"
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -68,6 +70,117 @@ GUID nvenc_codec_guid(VideoCodec codec) {
     throw std::invalid_argument("NVENC has no codec GUID for " + std::string(codec_name(codec)));
 }
 
+// SDK 13.0 NvEncoderD3D11 only maps NV12 and ARGB. Keep that adapter for SDR;
+// specialize the same SDK base for P010 allocation and capability checks.
+class NvEncoderP010D3D11 final : public NvEncoder {
+public:
+    NvEncoderP010D3D11(ID3D11Device* device, std::uint32_t width, std::uint32_t height)
+        : NvEncoder(NV_ENC_DEVICE_TYPE_DIRECTX, device, width, height,
+                    NV_ENC_BUFFER_FORMAT_YUV420_10BIT, 0, false),
+          device_(device) {}
+
+    ~NvEncoderP010D3D11() override { DestroyEncoder(); }
+
+    void require_hdr10_support(GUID codec) {
+        NV_ENC_CAPS_PARAM request{NV_ENC_CAPS_PARAM_VER};
+        request.capsToQuery = NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
+        int supports_ten_bit = 0;
+        NVENC_API_CALL(m_nvenc.nvEncGetEncodeCaps(m_hEncoder, codec, &request, &supports_ten_bit));
+        if (supports_ten_bit != 1) {
+            throw std::runtime_error("NVENC codec does not support 10-bit output");
+        }
+
+        std::uint32_t count = 0;
+        NVENC_API_CALL(m_nvenc.nvEncGetInputFormatCount(m_hEncoder, codec, &count));
+        if (count == 0) {
+            throw std::runtime_error("NVENC codec exposes no input formats");
+        }
+        std::vector<NV_ENC_BUFFER_FORMAT> formats(count);
+        std::uint32_t written = 0;
+        NVENC_API_CALL(m_nvenc.nvEncGetInputFormats(m_hEncoder, codec, formats.data(), count,
+                                                   &written));
+        if (written > count) {
+            throw std::runtime_error("NVENC returned an invalid input format count");
+        }
+        const auto supported = std::span(formats).first(written);
+        if (std::find(supported.begin(), supported.end(), GetPixelFormat()) == supported.end()) {
+            throw std::runtime_error("NVENC codec does not support P010 input");
+        }
+
+        UINT d3d_support = 0;
+        const HRESULT result = device_->CheckFormatSupport(DXGI_FORMAT_P010, &d3d_support);
+        if (FAILED(result)) {
+            throw_dxgi_error("CheckFormatSupport(P010)", result);
+        }
+        if (!(d3d_support & D3D11_FORMAT_SUPPORT_TEXTURE2D)) {
+            throw std::runtime_error("D3D11 device does not support P010 textures");
+        }
+    }
+
+private:
+    [[noreturn]] static void throw_dxgi_error(const char* operation, HRESULT result) {
+        std::ostringstream message;
+        message << operation << " failed, HRESULT=0x" << std::hex
+                << static_cast<std::uint32_t>(result);
+        throw std::runtime_error(message.str());
+    }
+
+    void AllocateInputBuffers(std::int32_t num_input_buffers) override {
+        if (num_input_buffers <= 0 || !IsHWEncoderInitialized()) {
+            throw std::runtime_error("Invalid P010 encoder buffer allocation");
+        }
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = GetMaxEncodeWidth();
+        desc.Height = GetMaxEncodeHeight();
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_P010;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        // Capture uses CopyResource from its own P010 render target.
+
+        const auto count = static_cast<std::size_t>(num_input_buffers);
+        std::vector<void*> input_frames;
+        input_frames.reserve(count);
+        textures_.reserve(count);
+        m_vRegisteredResources.reserve(count);
+        m_vInputFrames.reserve(count);
+        for (std::int32_t i = 0; i < num_input_buffers; ++i) {
+            auto& texture = textures_.emplace_back();
+            const HRESULT result = device_->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+            if (FAILED(result)) {
+                throw_dxgi_error("CreateTexture2D(P010)", result);
+            }
+            input_frames.push_back(texture.Get());
+        }
+        RegisterInputResources(std::move(input_frames), NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
+                               static_cast<int>(desc.Width), static_cast<int>(desc.Height), 0,
+                               GetPixelFormat());
+    }
+
+    void ReleaseInputBuffers() noexcept override {
+        if (!m_vRegisteredResources.empty()) UnregisterInputResources();
+        m_vInputFrames.clear();
+        // The COM owners live through DestroyEncoder, including if input
+        // registration failed partway through initialization.
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> textures_;
+};
+
+std::unique_ptr<NvEncoder> make_nvenc_backend(VideoCodec codec, ID3D11Device* device,
+                                              std::uint32_t width, std::uint32_t height,
+                                              bool hdr10) {
+    if (!hdr10) {
+        return std::make_unique<NvEncoderD3D11>(device, width, height, NV_ENC_BUFFER_FORMAT_ARGB, 0);
+    }
+    auto encoder = std::make_unique<NvEncoderP010D3D11>(device, width, height);
+    encoder->require_hdr10_support(nvenc_codec_guid(codec));
+    return encoder;
+}
+
 /**
  * The per-codec part of the encoder configuration.
  *
@@ -95,6 +208,47 @@ void apply_codec_config(VideoCodec codec, NV_ENC_CONFIG& config) {
     }
 }
 
+void apply_hdr10_config(VideoCodec codec, NV_ENC_CONFIG& config) {
+    // The capture path already writes limited-range PQ in BT.2020 NCL YCbCr;
+    // signal those samples as-is rather than converting 8-bit RGB or inventing
+    // mastering display and content light level metadata for the desktop.
+    config.rcParams.enableLookahead = 0;
+    config.rcParams.lookaheadDepth = 0;
+    if (codec == VideoCodec::Av1) {
+        config.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+        auto& av1 = config.encodeCodecConfig.av1Config;
+        av1.chromaFormatIDC = 1;
+        av1.inputBitDepth = NV_ENC_BIT_DEPTH_10;
+        av1.outputBitDepth = NV_ENC_BIT_DEPTH_10;
+        av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+        av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+        av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+        av1.colorRange = 0; // Studio swing.
+        av1.chromaSamplePosition = 0; // AV1 cannot describe horizontally centered 4:2:0.
+        av1.outputMaxCll = 0;
+        av1.outputMasteringDisplay = 0;
+    } else {
+        config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN10_GUID;
+        auto& hevc = config.encodeCodecConfig.hevcConfig;
+        hevc.chromaFormatIDC = 1;
+        hevc.inputBitDepth = NV_ENC_BIT_DEPTH_10;
+        hevc.outputBitDepth = NV_ENC_BIT_DEPTH_10;
+        hevc.outputMaxCll = 0;
+        hevc.outputMasteringDisplay = 0;
+        auto& vui = hevc.hevcVUIParameters;
+        vui.videoSignalTypePresentFlag = 1;
+        vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+        vui.videoFullRangeFlag = 0;
+        vui.colourDescriptionPresentFlag = 1;
+        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+        vui.chromaSampleLocationFlag = 1;
+        vui.chromaSampleLocationTop = 1; // Centered horizontally and vertically (HEVC type 1).
+        vui.chromaSampleLocationBot = 1;
+    }
+}
+
 std::vector<EncodedVideoFrame> convert_packets(VideoCodec codec,
                                                std::vector<NvEncOutputFrame>& packets) {
     std::vector<EncodedVideoFrame> frames;
@@ -117,19 +271,20 @@ class NvencEncoder final : public VideoEncoder {
 public:
     NvencEncoder(VideoCodec codec, ID3D11Device* device, std::uint32_t width,
                  std::uint32_t height, std::uint32_t fps, std::uint32_t bitrate_bps,
-                 protocol::VideoRateControl rate_control, std::uint32_t quality)
+                 protocol::VideoRateControl rate_control, std::uint32_t quality,
+                 bool hdr10 = false)
         : codec_(codec), device_(device),
-          encoder_(device, width, height, NV_ENC_BUFFER_FORMAT_ARGB, 0),
+          encoder_(make_nvenc_backend(codec, device, width, height, hdr10)),
           fps_(fps), bitrate_bps_(bitrate_bps), rate_control_(rate_control),
           // Matches the pre-refactor AV1 string exactly ("NVIDIA NVENC hardware AV1"), so the
           // startup/`--check-encoder` log lines stay byte-identical for the codec we already ship.
-          name_("NVIDIA NVENC hardware " + std::string(codec_name(codec))) {
+          name_("NVIDIA NVENC hardware " + std::string(codec_name(codec)) + (hdr10 ? " HDR10" : "")) {
         NV_ENC_INITIALIZE_PARAMS init{NV_ENC_INITIALIZE_PARAMS_VER};
         NV_ENC_CONFIG config{NV_ENC_CONFIG_VER};
         init.encodeConfig = &config;
-        encoder_.CreateDefaultEncoderParams(&init, nvenc_codec_guid(codec_),
-                                            NV_ENC_PRESET_P1_GUID,
-                                            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+        encoder_->CreateDefaultEncoderParams(&init, nvenc_codec_guid(codec_),
+                                             NV_ENC_PRESET_P1_GUID,
+                                             NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
         init.frameRateNum = fps;
         init.frameRateDen = 1;
         init.enablePTD = 1;
@@ -149,18 +304,19 @@ public:
                 init.encodeConfig->rcParams.vbvBufferSize;
         }
         apply_codec_config(codec_, *init.encodeConfig);
-        encoder_.CreateEncoder(&init);
+        if (hdr10) apply_hdr10_config(codec_, *init.encodeConfig);
+        encoder_->CreateEncoder(&init);
     }
 
     ~NvencEncoder() override {
         try {
-            encoder_.DestroyEncoder();
+            encoder_->DestroyEncoder();
         } catch (...) {
         }
     }
 
     ID3D11Texture2D* input_texture() override {
-        const NvEncInputFrame* input = encoder_.GetNextInputFrame();
+        const NvEncInputFrame* input = encoder_->GetNextInputFrame();
         return static_cast<ID3D11Texture2D*>(input->inputPtr);
     }
 
@@ -174,13 +330,13 @@ public:
             picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         }
         std::vector<NvEncOutputFrame> packets;
-        encoder_.EncodeFrame(packets, &picture);
+        encoder_->EncodeFrame(packets, &picture);
         return convert_packets(codec_, packets);
     }
 
     std::vector<EncodedVideoFrame> drain() override {
         std::vector<NvEncOutputFrame> packets;
-        encoder_.EndEncode(packets);
+        encoder_->EndEncode(packets);
         return convert_packets(codec_, packets);
     }
 
@@ -193,7 +349,7 @@ public:
         NV_ENC_INITIALIZE_PARAMS initialize{NV_ENC_INITIALIZE_PARAMS_VER};
         NV_ENC_CONFIG config{NV_ENC_CONFIG_VER};
         initialize.encodeConfig = &config;
-        encoder_.GetInitializeParams(&initialize);
+        encoder_->GetInitializeParams(&initialize);
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         config.rcParams.averageBitRate = bitrate_bps;
         config.rcParams.maxBitRate = bitrate_bps;
@@ -206,7 +362,7 @@ public:
         // A bitrate-only update does not require an encoder reset or IDR. The
         // NVENC low-latency sample uses the same form; forcing an IDR for every
         // AIMD step creates a large periodic burst and visible stutter.
-        if (!encoder_.Reconfigure(&reconfigure)) return false;
+        if (!encoder_->Reconfigure(&reconfigure)) return false;
         bitrate_bps_ = bitrate_bps;
         return true;
     }
@@ -218,7 +374,7 @@ public:
 private:
     VideoCodec codec_;
     ID3D11Device* device_;
-    NvEncoderD3D11 encoder_;
+    std::unique_ptr<NvEncoder> encoder_;
     std::uint32_t fps_ = 0;
     std::uint32_t bitrate_bps_ = 0;
     protocol::VideoRateControl rate_control_ = protocol::VideoRateControl::Cbr;
@@ -233,6 +389,40 @@ std::unique_ptr<VideoEncoder> create_nvenc_encoder(
     protocol::VideoRateControl rate_control, std::uint32_t quality) {
     return std::make_unique<NvencEncoder>(codec, device, width, height, fps, bitrate_bps,
                                           rate_control, quality);
+}
+
+std::uint32_t nvenc_hdr10_mask(ID3D11Device* device, std::uint32_t width, std::uint32_t height) noexcept {
+    if (!device || !width || !height || ((width | height) & 1u)) return 0;
+    std::uint32_t result = 0;
+    try {
+        NvEncoderP010D3D11 probe(device, width, height);
+        for (const auto codec : {VideoCodec::Av1, VideoCodec::H265}) {
+            try {
+                probe.require_hdr10_support(nvenc_codec_guid(codec));
+                result |= protocol::codec_bit(codec_wire_value(codec));
+            } catch (const std::exception&) {
+                // No profile/format for this codec. Still check the other one.
+            }
+        }
+    } catch (const std::exception&) {
+        return 0; // No NVIDIA session: e.g. oneVPL device or exhausted session quota.
+    }
+    return result;
+}
+
+std::unique_ptr<VideoEncoder> create_nvenc_hdr10_encoder(
+    VideoCodec codec, ID3D11Device* device, std::uint32_t width, std::uint32_t height,
+    std::uint32_t fps, std::uint32_t bitrate_bps,
+    protocol::VideoRateControl rate_control, std::uint32_t quality) {
+    if (codec != VideoCodec::Av1 && codec != VideoCodec::H265) {
+        throw std::invalid_argument("NVENC HDR10 supports only AV1 and HEVC");
+    }
+    if (!device || !fps || !width || !height || (width & 1u) || (height & 1u) ||
+        width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+        throw std::invalid_argument("NVENC HDR10 requires a D3D11 device, valid even dimensions and FPS");
+    }
+    return std::make_unique<NvencEncoder>(codec, device, width, height, fps, bitrate_bps,
+                                          rate_control, quality, true);
 }
 
 std::unique_ptr<VideoEncoder> create_nvenc_av1_encoder(

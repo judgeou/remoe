@@ -13,6 +13,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -60,8 +61,12 @@ import top.ozaoza.remoe.binding.AndroidBindingClient
 import top.ozaoza.remoe.binding.BindInviteParser
 import top.ozaoza.remoe.binding.BindingState
 import top.ozaoza.remoe.binding.HostSummary
+import top.ozaoza.remoe.binding.HostConnectionPolicy
+import top.ozaoza.remoe.binding.HostInviteConflict
+import top.ozaoza.remoe.signaling.ReplacementOwner
 import top.ozaoza.remoe.binding.ManagedHostConnectResult
 import top.ozaoza.remoe.binding.managedHostReconnect
+import top.ozaoza.remoe.binding.InviteRetryWindow
 import top.ozaoza.remoe.binding.QrScannerActivity
 import top.ozaoza.remoe.binding.ServerSettingsStore
 import top.ozaoza.remoe.input.AndroidKeyMapper
@@ -98,7 +103,9 @@ import top.ozaoza.remoe.rtc.OpusSdp
 import top.ozaoza.remoe.rtc.RtcSession
 import top.ozaoza.remoe.rtc.SessionDisplays
 import top.ozaoza.remoe.rtc.SessionResumePolicy
+import top.ozaoza.remoe.rtc.StreamRouteMonitor
 import top.ozaoza.remoe.rtc.TextureViewVideoRenderer
+import top.ozaoza.remoe.rtc.Hdr10Support
 import top.ozaoza.remoe.signaling.ConnectionInvite
 import top.ozaoza.remoe.signaling.InviteParser
 // Aliased because android.text.InputType is already imported in this file for
@@ -107,11 +114,7 @@ import top.ozaoza.remoe.protocol.ClientConfig
 import top.ozaoza.remoe.protocol.InputType as RemoteInputType
 import top.ozaoza.remoe.protocol.Protocol
 import top.ozaoza.remoe.protocol.RemoteInputEvent
-import top.ozaoza.remoe.protocol.RemoteUnlockDetail
-import top.ozaoza.remoe.protocol.RemoteUnlockState
 import top.ozaoza.remoe.protocol.StreamHeader
-import top.ozaoza.remoe.unlock.rememberWindowsAccount
-import top.ozaoza.remoe.unlock.suggestWindowsAccount
 import top.ozaoza.remoe.protocol.VideoCodec
 import top.ozaoza.remoe.protocol.VideoRateControl
 import top.ozaoza.remoe.settings.ActionBarSettings
@@ -124,6 +127,7 @@ import top.ozaoza.remoe.settings.ShortcutSettings
 import top.ozaoza.remoe.settings.ShortcutSettingsStore
 import top.ozaoza.remoe.settings.VideoConnectionSettings
 import top.ozaoza.remoe.settings.VideoSettingsStore
+import top.ozaoza.remoe.ui.Hdr10VideoLayer
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -139,6 +143,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private lateinit var remoteTouchLayer: RemoteKeyboardView
     private val hardwareKeyboard = RemoteKeyboardController { session?.sendInput(it) == true }
     private var renderer: TextureViewVideoRenderer? = null
+    private var hdr10VideoLayer: Hdr10VideoLayer? = null
     private var streamGeometry = RemoteStreamGeometry()
     private lateinit var remoteCursor: RemoteCursorView
     private var touchController: RemoteTouchController? = null
@@ -159,18 +164,22 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private lateinit var codecProbeButton: Button
     private lateinit var scanBindButton: Button
     private lateinit var deviceLoginButton: Button
+    private lateinit var bindingHintView: TextView
     private lateinit var bindingStatusView: TextView
     private lateinit var hostListView: LinearLayout
     private var nativeAuthEpoch = 0L
     private var hostListEpoch = 0L
     private var hostRows = emptyList<HostSummary>()
     private var takeoverUiEpoch = 0L
+    private val replacementOwner = ReplacementOwner()
+    private var manualInvitePending = false
     private var takeoverDialog: AlertDialog? = null
     private var takeoverConfirmation: ManagedHostConnectResult.Confirmation? = null
     private var takeoverCall: okhttp3.Call? = null
     private lateinit var controlPanel: ScrollView
     private lateinit var remoteToolbar: RemoteActionBar
     private lateinit var performanceButton: RemoteActionButton
+    private lateinit var soundButton: RemoteActionButton
     private lateinit var scrollStepButton: RemoteActionButton
     /** 触屏/旋转 carry a mode, and their labels hide themselves — the highlight is the only cue. */
     private lateinit var touchModeButton: RemoteActionButton
@@ -237,12 +246,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
 
     /** The open clipboard-history dialog, or null. Its list is rebuilt when a new history arrives. */
     private var clipboardHistoryDialog: AlertDialog? = null
-
-    /**
-     * The unlock panel, while it is open. Held so a Host progress report can update it (and close it
-     * on success) without the user having to reopen the panel to see what happened.
-     */
-    private var remoteUnlockDialog: AlertDialog? = null
 
     /** What the Host can encode, or null before it reports. Read by the codec picker. */
     private var codecSupport: top.ozaoza.remoe.protocol.CodecSupport? = null
@@ -537,6 +540,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         val invite: ConnectionInvite,
         val config: ClientConfig,
         val audioBitrateKbps: Int?,
+        val muted: Boolean = false,
     )
 
     private var lastConnection: ConnectionRequest? = null
@@ -545,7 +549,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private var userWantsConnected = false
 
     /** Activity 是否在前台。决定"会话死了"是当场报错还是留到回前台再恢复。 */
-    private var appInForeground = true
+    @Volatile private var appInForeground = true
+    @Volatile private var routes: StreamRouteMonitor? = null
 
     /** 回前台时恢复挂起或意外断开的会话。 */
     private var resumePending = false
@@ -561,9 +566,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private val sessionStartedAtMs = java.util.concurrent.atomic.AtomicLong(0)
 
     /**
-     * 最近一次**真的收到画面帧**的时刻（单调时钟），0 表示这次会话还没收到过帧。
+     * 最近一次**真的收到 SDR 画面帧**的时刻（单调时钟），0 表示还没收到 SDR 帧。
      *
-     * ★ 这是唯一可靠的"连接还好不好用"的判据，也是本次修「回来不能自动恢复」的关键。
+     * ★ 连接活跃性看 [lastPictureFrameAtMs]，也包括会话直接解码的 HDR10 画面。
      *
      * 原先只看会话对象的状态（`onError` 有没有来过 / `isClosed`），但**进程在后台被冻结时，
      * ICE 的超时回调根本不会被执行** —— 两边都还"以为"连着，状态判据永远是"健康"，
@@ -720,7 +725,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         app = application as RemoeApplication
+        routes = runCatching {
+            getSystemService(android.net.ConnectivityManager::class.java)?.let { manager ->
+                StreamRouteMonitor(manager).also { it.start(bindingHandler) }
+            }
+        }.getOrNull()
         // ★ 服务器地址跟着绑定二维码走：扫码认领后由 client 存进 ServerSettingsStore，
         //   之后的 refresh/hosts/connect/login 都用它。见 AndroidBindingClient.server（2026-10-08）。
         bindingClient = AndroidBindingClient(app.httpClient, ServerSettingsStore(this))
@@ -793,20 +804,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // 「编解码」和上面三个并列，但它改的是**下一次连接**：格式进了 SDP 与之后的每一个包，
         // 中途换需要重新协商，所以面板里明确写"重连生效"而不是假装当前会话会变。
         remoteToolbar.add("codec", RemoteActionIcon.CODEC, "编解码") { showCodecPicker() }
+        soundButton = remoteToolbar.add("sound", RemoteActionIcon.MUTED, "声音") { toggleRemoteSound() }
+        updateSoundButton()
         remoteToolbar.add("typing", RemoteActionIcon.TYPING, "打字") { openSystemInput() }
         // 剪贴板历史（host 0.8.15+）。放在「打字」旁边：两者都是"把文字搬来搬去"。
         remoteToolbar.add("clipboard", RemoteActionIcon.CLIPBOARD, "剪贴板") {
             showClipboardHistory()
-        }
-        // ★★ 解锁（host 0.8.21+）。常驻入口，不随锁屏状态显隐。
-        //
-        // 为什么常驻：客户端判断"现在是不是锁屏"只能靠画面（不可靠），而 host 侧判断是最准的
-        // —— 主机一发 RequestRemoteUnlock 就会自己检查 input desktop，没锁屏时立刻回
-        // NotLocked，一句话都不会多跑。让按钮常驻、由 host 判定，比让客户端猜更省事也更准。
-        //
-        // ★★ 绝不自动触发。锁屏是用户意图（包括他自己按 Win+L），自动解锁会让那个意图失效。
-        remoteToolbar.add("unlock", RemoteActionIcon.UNLOCK, "解锁") {
-            showRemoteUnlockPanel()
         }
         remoteToolbar.add("disconnect", RemoteActionIcon.DISCONNECT, "断开") {
             disconnect("用户断开")
@@ -878,6 +881,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // Long press the overlay to move it; let go near an edge and it snaps there.
         installPerformancePanelDrag()
         showStatus("登录后选择一台在线电脑")
+        probeExecutor.execute {
+            val hasDeviceKey = runCatching { deviceIdentityStore.current() != null }.getOrDefault(false)
+            postUi { renderDeviceKeyAvailability(hasDeviceKey) }
+        }
         restoreNativeSession()
         remoteRoot.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (!remoteModeActive) return@addOnLayoutChangeListener
@@ -975,7 +982,14 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             }
         }
         deviceLoginButton = secondaryButton("使用本机密钥登录").apply {
+            visibility = View.GONE
             setOnClickListener { loginWithDeviceKey() }
+        }
+        bindingHintView = textView(13f, Color.rgb(145, 154, 170)).apply {
+            text = "在电脑浏览器打开你自己的信令站点并登录。点网页「添加 Host」，填写电脑上的配对码；" +
+                "同一账号下每台电脑各配对一次。\n" +
+                "点网页「绑定手机」生成二维码，用手机扫码后回网页核对并批准。每部手机单独扫一个新码。"
+            visibility = View.GONE
         }
         bindingStatusView = textView(14f, Color.rgb(205, 214, 228))
         hostListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1008,8 +1022,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             // （不进 ClientConfig），而且**主机到底能不能编，要连上之后才知道** —— 那一句
             // 说明就写在栏位底下，免得用户以为选了没生效。
             addView(buildCodecChoiceRow(), matchWrap(top = 12))
+            val soundPrefs = this@MainActivity.getSharedPreferences("remote_audio", MODE_PRIVATE)
             receiveAudio = CheckBox(this@MainActivity).apply {
-                text = "本次接收电脑声音"
+                text = "接收电脑声音"
+                isChecked = soundPrefs.getBoolean("receive", false)
                 setTextColor(Color.rgb(225, 232, 240))
                 isSaveEnabled = false
             }
@@ -1017,9 +1033,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 orientation = LinearLayout.HORIZONTAL
                 addView(receiveAudio, weightedColumn())
                 val bitrate = settingColumn("Opus kbps", audioBitrateInput)
-                bitrate.visibility = View.GONE
+                bitrate.visibility = if (receiveAudio.isChecked) View.VISIBLE else View.GONE
                 addView(bitrate, weightedColumn(start = 8))
                 receiveAudio.setOnCheckedChangeListener { _, checked ->
+                    soundPrefs.edit().putBoolean("receive", checked).apply()
                     bitrate.visibility = if (checked) View.VISIBLE else View.GONE
                 }
             }, matchWrap(top = 6))
@@ -1072,6 +1089,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 text = "账号"
                 typeface = Typeface.DEFAULT_BOLD
             }, matchWrap(top = 30))
+            addView(bindingHintView, matchWrap(top = 8))
             addView(scanBindButton, matchWrap(top = 12))
             addView(deviceLoginButton, matchWrap(top = 8))
             addView(bindingStatusView, matchWrap(top = 12))
@@ -1304,8 +1322,17 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             }
         }, matchWrap(top = 8))
         rows.addView(textView(12f, Color.rgb(145, 154, 170)).apply {
-            text = "勾上后每次连上都会请主机开启虚拟屏并切过去；不勾则连实体屏。" +
-                "需要主机 0.8.9 及以上。"
+            text = "勾选后，仅在主机允许、存在实体屏且虚拟屏未在使用时自动请求开启并切换。"
+        }, matchWrap(top = 4))
+
+        rows.addView(CheckBox(this).apply {
+            setText(R.string.auto_hdr10_title)
+            isChecked = videoSettingsStore.autoHdr10
+            setTextColor(Color.rgb(225, 232, 240))
+            setOnCheckedChangeListener { _, checked -> videoSettingsStore.autoHdr10 = checked }
+        }, matchWrap(top = 8))
+        rows.addView(textView(12f, Color.rgb(145, 154, 170)).apply {
+            setText(R.string.auto_hdr10_hint)
         }, matchWrap(top = 4))
 
         // ★★ 0.7.33: 远端指针 —— 自绘的虚拟光标，还是画面里的真实光标。
@@ -1674,6 +1701,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                                     verification.onSuccess { tokens ->
                                         invalidateNativeAuth()
                                         nativeSessionStore.save(tokens)
+                                        renderDeviceKeyAvailability(true)
                                         bindingStatusView.setTextColor(Color.rgb(90, 225, 175))
                                         bindingStatusView.text = "本机已安全绑定到账号。"
                                         loadHosts()
@@ -1706,6 +1734,11 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         }
     }
 
+    private fun renderDeviceKeyAvailability(hasDeviceKey: Boolean) {
+        bindingHintView.visibility = if (hasDeviceKey) View.GONE else View.VISIBLE
+        deviceLoginButton.visibility = if (hasDeviceKey) View.VISIBLE else View.GONE
+    }
+
     private fun loginWithDeviceKey() {
         val scope = beginNativeAuthChange()
         deviceLoginButton.isEnabled = false
@@ -1716,6 +1749,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             if (identity == null) {
                 postUi {
                     if (!scope.isCurrent()) return@postUi
+                    renderDeviceKeyAvailability(false)
                     showBindingFailure(IllegalStateException("本机尚未绑定，请先扫描网页二维码"))
                     deviceLoginButton.isEnabled = true
                 }
@@ -1891,11 +1925,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         hostListView.removeAllViews()
         if (hostRows.isEmpty()) {
             hostListView.addView(textView(13f, Color.rgb(145, 154, 170)).apply {
-                text = "账号下还没有 Host。"
+                text = "这个账号还没有电脑。在电脑浏览器登录同一信令站点、同一账号，点「添加 Host」" +
+                    "填写电脑上的配对码（每台电脑配对一次），再回手机点「刷新」。"
             })
         }
         hostRows.forEach { host ->
-            hostListView.addView(secondaryButton("${if (host.online) "●" else "○"} ${host.name}").apply {
+            val label = if (host.online) "● ${host.name}  ·  ${host.policy.action}" else "○ ${host.name}"
+            hostListView.addView(secondaryButton(label).apply {
                 isEnabled = host.online && session == null
                 setOnClickListener {
                     if (scope.isCurrent() && epoch == hostListEpoch) {
@@ -1903,6 +1939,11 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                     }
                 }
             }, matchWrap(top = 4))
+            if (host.policy != HostConnectionPolicy.UNKNOWN) {
+                hostListView.addView(textView(13f, Color.rgb(164, 182, 199)).apply {
+                    text = "连接策略：${host.policy.label}"
+                }, matchWrap(top = 2))
+            }
         }
     }
 
@@ -1911,7 +1952,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      *
      * ★★ 两条路共用：**用户手动点连接** 与 **回前台自动恢复**。
      *
-     * 共用的理由：它们遇到的拒绝就是同一件事 —— 服务端 `Host is already in use`。
+     * 只有手动首请求能申请接管。普通占用仍按原计划重试，用户可随时重新点选电脑。
+     * 仅自动恢复在收到明确冲突后加快探测。
      * 那个占用标记要等**服务端察觉上一个客户端已经走了**才释放（客户端不干净地消失时，
      * 靠心跳发现，约 30–60 秒），所以"试一次就放弃"必然踩在这个窗口里。
      *
@@ -1925,6 +1967,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         attempt: Int,
         tag: String,
         manualHost: HostSummary? = null,
+        retry: InviteRetryWindow = InviteRetryWindow(automatic = tag == TAG_RESUME),
         onInvite: (String) -> Unit,
     ) {
         if (manualHost == null && (takeoverDialog != null || takeoverCall != null)) return
@@ -1932,9 +1975,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         val scope = nativeAuthScope()
         val confirmationEpoch = takeoverUiEpoch
         val reconnect = managedHostReconnect(automatic = manualHost == null, attempt = attempt)
+        if (!reconnect) manualInvitePending = true
         app.diagnosticLog.append(
             "lifecycle",
-            "$tag: requesting a fresh invite ($attempt/$MAX_RESUME_INVITE_ATTEMPTS)",
+            "$tag: requesting a fresh invite ($attempt), reconnect=$reconnect, policy=${manualHost?.policy}",
         )
         withAccess(
             scope = scope,
@@ -1943,7 +1987,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                     app.diagnosticLog.append("lifecycle", "$tag: stale token failure ignored")
                     return@withAccess
                 }
-                onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error)
+                if (!reconnect) manualInvitePending = false
+                onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error, retry)
             },
         ) { accessToken ->
             if (resumeRetryGeneration.get() != generation) return@withAccess
@@ -1968,6 +2013,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                         return@postUi
                     }
                     if (manualHost == null && (takeoverDialog != null || takeoverCall != null)) return@postUi
+                    if (!reconnect) manualInvitePending = false
                     result.onSuccess { response ->
                         when (response) {
                             is ManagedHostConnectResult.Invite -> {
@@ -1976,6 +2022,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                             }
                             is ManagedHostConnectResult.Confirmation -> {
                                 if (manualHost != null && !reconnect) {
+                                    app.diagnosticLog.append("lifecycle", "connect: confirmation offered")
                                     showManagedTakeover(manualHost, scope, generation, confirmationEpoch, response, onInvite)
                                 } else {
                                     response.discard()
@@ -1983,7 +2030,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                             }
                         }
                     }.onFailure { error ->
-                        onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error)
+                        onInviteUnavailable(scope, hostId, attempt, tag, onInvite, error, retry)
                     }
                 }
             }
@@ -2074,7 +2121,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     /**
      * 拿不到新邀请（多半是"主机仍被占用"，也可能只是网络没醒）⇒ **隔一会儿再试**，试完才放弃。
      *
-     * ★ 与服务端释放窗口对齐：12 次 × 最多 20 秒 ≈ 2.5 分钟。
+     * 短探测结束后仍保留原本的长退避预算。
      * ★ 与"会话失败"的重试预算**分开**：那是"连上了又断"，这是"还没连上"，节奏不同。
      */
     private fun onInviteUnavailable(
@@ -2084,24 +2131,24 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         tag: String,
         onInvite: (String) -> Unit,
         error: Throwable,
+        retry: InviteRetryWindow,
     ) {
         val message = error.message ?: error.javaClass.simpleName
         app.diagnosticLog.append(
             "lifecycle",
-            "$tag: invite unavailable ($attempt/$MAX_RESUME_INVITE_ATTEMPTS): $message",
+            "$tag: invite unavailable ($attempt): $message",
         )
         val stillWanted = if (tag == TAG_RESUME) userWantsConnected && lastConnection != null else true
-        if (attempt < MAX_RESUME_INVITE_ATTEMPTS && stillWanted) {
-            val delay = minOf(
-                RESUME_INVITE_RETRY_DELAY_MS * attempt,
-                RESUME_INVITE_RETRY_MAX_DELAY_MS,
-            )
+        val delay = if (stillWanted) retry.delayMs(attempt, error) else null
+        if (delay != null) {
             val generation = resumeRetryGeneration.get()
             app.diagnosticLog.append("lifecycle", "$tag: retrying in ${delay}ms")
             if (attempt == 1) {
                 // 远程会话里 `showStatus` 挂在 GONE 的 `controlPanel` 上（铁律 58）；只有 Toast 一定看得见。
                 toast(
-                    if (message.contains("already in use", ignoreCase = true)) {
+                    if (tag == TAG_MANUAL && error is HostInviteConflict && error.occupied) {
+                        "电脑正在使用，将继续重试。可重新点选电脑申请连接。".also { bindingStatusView.text = it }
+                    } else if (message.contains("already in use", ignoreCase = true)) {
                         "主机仍被上一次会话占用，正在等待释放…"
                     } else {
                         "暂时拿不到连接，正在重试…"
@@ -2111,7 +2158,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             bindingHandler.postDelayed(
                 {
                     if (scope.isCurrent() && resumeRetryGeneration.get() == generation) {
-                        requestInviteWithRetry(hostId, attempt + 1, tag, onInvite = onInvite)
+                        requestInviteWithRetry(hostId, attempt + 1, tag, retry = retry, onInvite = onInvite)
                     } else {
                         app.diagnosticLog.append("lifecycle", "$tag: retry cancelled")
                     }
@@ -2129,7 +2176,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     private fun connectManagedHost(host: HostSummary, audioBitrateKbps: Int?) {
-        if (session != null || connectionPreparing || takeoverCall != null) return
+        if (session != null || connectionPreparing || takeoverCall != null || takeoverDialog != null) return
+        if (manualInvitePending) return toast("正在申请连接，请稍候…")
         cancelPendingResumeRetries()
         bindingStatusView.text = "正在请求 Host 连接…"
         requestInviteWithRetry(host.id, attempt = 1, tag = TAG_MANUAL, manualHost = host) { managedInvite ->
@@ -2157,6 +2205,48 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 }
             }
         }
+    }
+
+    private fun updateSoundButton() {
+        val playing = session?.audioPlaying == true
+        soundButton.active = playing
+        soundButton.setIcon(if (playing) RemoteActionIcon.SOUND else RemoteActionIcon.MUTED)
+        soundButton.contentDescription = if (playing) "声音已开启，点按静音" else "声音已关闭，点按开启"
+    }
+
+    private fun toggleRemoteSound() {
+        val active = session ?: return toast("正在连接，请稍后再试")
+        val request = lastConnection ?: return
+        if (connectionPreparing || active.isClosed || active.wasReplaced) return
+        if (request.audioBitrateKbps == null) {
+            if (request.hostId == null) {
+                infoDialog("声音", "请在连接前勾选「接收电脑声音」，再使用新邀请连接。")
+                return
+            }
+            val bitrate = enteredAudioBitrate() ?: OpusSdp.DEFAULT_BITRATE_KBPS
+            AlertDialog.Builder(this)
+                .setTitle("开启电脑声音")
+                .setMessage("本次连接没有请求音频。开启后将短暂重连，不改变下次手动连接的设置。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开启并重连") { _, _ ->
+                    if (session === active && lastConnection === request && userWantsConnected &&
+                        !active.wasReplaced && !active.isClosed && appInForeground &&
+                        takeoverDialog == null && takeoverCall == null) {
+                        lastConnection = request.copy(audioBitrateKbps = bitrate, muted = false)
+                        resumeConnectionNow("开启电脑声音")
+                    }
+                }.show()
+            return
+        }
+        if (!active.audioAvailable) {
+            toast(if (firstFrameDrawn.get()) "本次连接没有可用音轨，请检查主机声音设置" else "正在连接音频…")
+            return
+        }
+        val play = !active.audioPlaying
+        if (!active.setPlaybackEnabled(play)) return toast("声音切换失败，请重试")
+        lastConnection = request.copy(muted = !play)
+        updateSoundButton()
+        toast(if (play) "电脑声音已开启" else "电脑声音已静音")
     }
 
     private fun enteredAudioBitrate(): Int? =
@@ -2218,7 +2308,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         videoSettingsStore.save(videoSettings)
         diagnosticsView.text = "log: ${app.diagnosticLog.path()}"
         userWantsConnected = true
-        receiveAudio.isChecked = false
         resumePending = false
         // 用户主动发起的连接拿满重试额度；否则上一次自动恢复用剩的计数会立刻把这次也判成"超限"。
         autoResumeAttempts.set(0)
@@ -2232,7 +2321,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // ★ 记下参数：会话被后台掐断后要用**同一份**重连，而不是让用户回来重填一遍。
         lastConnection = ConnectionRequest(hostId, invite, config, audioBitrateKbps)
         enterRemoteMode()
-        // A resumed session keeps its original audio choice. New connections still default to silent.
+        // Reconnect uses the active session’s choice; new sessions read the saved checkbox.
         startSession(invite, config, audioBitrateKbps)
     }
 
@@ -2244,6 +2333,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      * 否则自动恢复会走一条和手动连接不同的路径，而那条路径平时没人会去测。
      */
     private fun startSession(invite: ConnectionInvite, config: ClientConfig, audioBitrateKbps: Int? = null) {
+        val preferHdr10 = videoSettingsStore.autoHdr10
+        updateSoundButton()
         // ★ 新会话从"还没收到过帧"开始。留着上一会话的时间戳，它会在第一帧到达之前就被
         //   `onStart` 判成"好久没帧了"，于是刚回来又重连一次 —— 变成来回重连。
         lastFrameAtMs.set(0)
@@ -2279,7 +2370,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                 if (!connectionPreparing) return@postUi
                 runtime.onSuccess { readyRuntime ->
                     try {
-                        val readyRenderer = ensureRemoteRenderer(readyRuntime)
+                        val readyRenderer = ensureRemoteRenderer(readyRuntime, preferHdr10)
+                        val hdrLayer = hdr10VideoLayer
                         val readyDisplays = SessionDisplays()
                         val readySession = RtcSession(
                             runtime = readyRuntime,
@@ -2293,11 +2385,21 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
                             codecMask = videoSettingsStore.loadCodecMask(),
                             receiveAudio = audioBitrateKbps != null,
                             audioBitrateKbps = audioBitrateKbps ?: OpusSdp.DEFAULT_BITRATE_KBPS,
+                            initiallyMuted = lastConnection?.muted == true,
                             weakNetwork = videoSettingsStore.weakNetwork,
                             dynamicResolution = videoSettingsStore.dynamicResolution,
+                            foregroundWifi = { appInForeground && routes?.wifi == true },
+                            preferHdr10 = hdrLayer != null,
                         )
                         session = readySession
+                        replacementOwner.bind(readySession.replacementKey)
+                        routes?.newSession()
                         displays = readyDisplays
+                        hdrLayer?.bind { surface, display ->
+                            if (session === readySession && hdr10VideoLayer === hdrLayer) {
+                                readySession.setHdr10Surface(surface, display)
+                            }
+                        }
                         connectionPreparing = false
                         // 准备阶段结束了 —— 撤掉兜底看门狗（后面交给 firstFrameWatchdog）。
                         watchdogHandler.removeCallbacks(preparationWatchdog)
@@ -2354,7 +2456,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         }
     }
 
-    private fun ensureRemoteRenderer(runtime: RtcRuntime): TextureViewVideoRenderer {
+    private fun ensureRemoteRenderer(runtime: RtcRuntime, preferHdr10: Boolean): TextureViewVideoRenderer {
         renderer?.let { return it }
         // 新渲染器 ⇒ "画出来了"这件事要重新证明一次。
         firstFrameDrawn.set(false)
@@ -2362,6 +2464,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         readyRenderer.init(runtime.eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
             override fun onFirstFrameRendered() = forRenderer(readyRenderer) {
                 this@MainActivity.onFirstFrameRendered()
+                hdr10VideoLayer?.onSdrFrameDrawn()
             }
 
             override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) =
@@ -2373,16 +2476,29 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // Surface 生命周期写进诊断日志，便于区分未出帧和表面异常。
         readyRenderer.onSurfaceEvent = { event -> app.diagnosticLog.append("renderer", event) }
         renderer = readyRenderer
+        // Preserve the original TextureView hierarchy with HDR off. When opted in, both surfaces
+        // and the input mapping share the same viewport slot, including fractional zoom/pan.
+        hdr10VideoLayer = if (preferHdr10 && remoteVideoLayer.isHardwareAccelerated &&
+            Hdr10Support.hasHdrDisplay(remoteVideoLayer.display)
+        ) {
+            try {
+                Hdr10VideoLayer(this, readyRenderer)
+            } catch (error: RuntimeException) {
+                app.diagnosticLog.append("renderer", "HDR10 layer unavailable: ${error.javaClass.simpleName}")
+                null
+            }
+        } else null
+        val videoSlot = hdr10VideoLayer ?: readyRenderer
         // The picture lives inside the rotating video layer, and the touch surface sits above it.
         // Both are laid out by RemoteViewportController so they stay in step at every rotation.
-        remoteVideoLayer.addView(readyRenderer, FrameLayout.LayoutParams(
+        remoteVideoLayer.addView(videoSlot, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT,
             Gravity.CENTER,
         ))
         touchController = RemoteTouchController(
             view = remoteTouchLayer,
-            contentView = readyRenderer,
+            contentView = videoSlot,
             onDirectViewportChanged = ::reflectRemotePointerAfterRelayout,
             send = ::sendRemoteInput,
             onPointerMoved = { x, y -> onLocalPointerMoved(x, y) },
@@ -2398,6 +2514,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             // all), so this is only the sliver that must stay reachable: below it the picture could not
             // be dragged back. Scaled by density so it feels the same on any screen.
             viewport.keepVisiblePx = KEEP_VISIBLE_DP * resources.displayMetrics.density
+            // Bound the initial layout even if a saved 12x zoom is restored before decoding.
+            if (hdr10VideoLayer != null) viewport.setVideoBufferSize(remoteRoot.width, remoteRoot.height)
             viewport.setRootSize(remoteRoot.width, remoteRoot.height)
         }
         remoteKeySender = RemoteKeySender(::sendRemoteInput)
@@ -2437,6 +2555,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             }
 
             override fun onClipboardChanged() = whileCurrent { clipboardPanel.onClipboardChanged() }
+
+            override fun onHdr10Active(active: Boolean) = whileCurrent {
+                if (renderer === owner) hdr10VideoLayer?.setHdrActive(active)
+            }
 
             override fun onVideoTrack(track: VideoTrack) = forRenderer(owner) {
                 this@MainActivity.onVideoTrack(track)
@@ -2618,8 +2740,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // ★ `displayRotated` 不在这里复位：它是"观看方向"这个 UI 状态的标记，不是渲染器的。
         //   后台自动恢复的路径会调用本函数但**不**退出远程模式，那时把方向标记清掉，会让
         //   窗口还竖着、而代码以为在横屏。
+        val hdrLayer = hdr10VideoLayer
+        hdr10VideoLayer = null
+        hdrLayer?.unbind()
         renderer?.let { readyRenderer ->
-            remoteVideoLayer.removeView(readyRenderer)
+            remoteVideoLayer.removeView(hdrLayer ?: readyRenderer)
+            hdrLayer?.removeView(readyRenderer)
             readyRenderer.release()
         }
         renderer = null
@@ -2670,6 +2796,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         // The stream is up, so a subscription can now actually be delivered. The panel may well have
         // been left open across a reconnect, and this is what restores the "编码耗时" readout then.
         syncHostTelemetrySubscription()
+        updateSoundButton()
         // Keep the desktop size for the geometry readout — see `lastStreamHeader`.
         lastStreamHeader = header
         val rate = if (header.rateControl == VideoRateControl.FIXED_QUALITY) {
@@ -2793,19 +2920,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     /**
-     * How a remote unlock attempt is going (Host 0.8.21+).
-     *
-     * ★ Video keeps flowing during an unlock — the Host's own session is taken over by RDP and
-     * handed back — so this must NOT be treated as a connection problem.
-     */
-    override fun onRemoteUnlockState(
-        state: RemoteUnlockState,
-        detail: RemoteUnlockDetail,
-    ) = postUi {
-        presentRemoteUnlockState(state, detail)
-    }
-
-    /**
      * ★★★ 0.7.33: 告诉主机"画面里要不要带系统光标"。
      *
      * 判据只有一条：[DisplayModes.cursorCompositing] —— 主机认识这条消息。★ 旧主机会因为
@@ -2926,7 +3040,11 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     override fun onConnectionReplaced(reporter: RtcSession) = postUi {
-        if (session === reporter) stopReplacedSession()
+        // A media failure can detach the old session before the WSS close reaches the UI.
+        if (session === reporter || (userWantsConnected && replacementOwner.matches(reporter.replacementKey))) {
+            app.diagnosticLog.append("lifecycle", "takeover: stopped current session or pending recovery")
+            stopReplacedSession()
+        }
     }
 
     private fun stopReplacedSession() {
@@ -2934,6 +3052,20 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         disconnect(message)
         showStatus(message, true)
         if (appInForeground) toast(message)
+    }
+
+    override fun onLinkCheck(reporter: RtcSession) {
+        // Check the route only on a quiet link, and recheck ownership and traffic on the UI thread.
+        if (!reporter.linkQuiet(lastPictureFrameAtMs(reporter))) return
+        postUi {
+            if (session !== reporter || !userWantsConnected || lastConnection?.hostId == null ||
+                !appInForeground || takeoverDialog != null || takeoverCall != null) return@postUi
+            val switched = routes?.switchTime()
+            if (!reporter.linkSilent(lastPictureFrameAtMs(reporter), switched)) return@postUi
+            app.diagnosticLog.append("network", "Silent direct path; validated handover=${switched != null}")
+            resumePending = false
+            resumeConnectionNow("原有直连没有响应，正在重新连接", handover = switched != null)
+        }
     }
 
     override fun onError(message: String) {
@@ -2992,7 +3124,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      *   ② **重试预算**。`autoResumeAttempts` 只在这个函数里递增 —— 预算只有一个来源，
      *      才不会出现"A 处加了 B 处忘了"这种漏算。
      */
-    private fun resumeConnectionNow(reason: String) {
+    private fun resumeConnectionNow(reason: String, handover: Boolean = false) {
         if (takeoverDialog != null || takeoverCall != null) return
         if (session?.wasReplaced == true) {
             stopReplacedSession()
@@ -3035,7 +3167,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             // 那里天然排在"旧会话已释放"之后，顺序不用再手工保证）。
             postUi {
                 if (generation == resumeRetryGeneration.get() && takeoverDialog == null && takeoverCall == null) {
-                    startResumeWithFreshInvite(request)
+                    startResumeWithFreshInvite(request, handover)
                 }
             }
         }
@@ -3068,7 +3200,7 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      *   而恢复的第一件事就是**用 HTTP 去申请新邀请**，这一步当时必然失败。
      *   失败一次就放弃，等于"用户一开屏就恢复 ⇒ 必然失败"。
      */
-    private fun startResumeWithFreshInvite(request: ConnectionRequest, attempt: Int = 1) {
+    private fun startResumeWithFreshInvite(request: ConnectionRequest, handover: Boolean) {
         // 重试是"一次性闭包"，可能落在用户已经手动连上之后 —— 那时必须丢掉，
         // 否则会再建一个会话，和现有那个打架。
         if (session != null || !userWantsConnected || lastConnection !== request) {
@@ -3082,7 +3214,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             startSession(request.invite, request.config, request.audioBitrateKbps)
             return
         }
-        requestInviteWithRetry(hostId, attempt, TAG_RESUME) { freshInvite ->
+        val retry = InviteRetryWindow(automatic = true, handover = handover)
+        requestInviteWithRetry(hostId, 1, TAG_RESUME, retry = retry) { freshInvite ->
             val parsed = runCatching { InviteParser.parse(freshInvite) }.getOrNull()
             if (parsed == null) {
                 // 服务器给了东西但解不开：不是"等一等"能解决的，重试没有意义。
@@ -3178,6 +3311,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
 
     private fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) {
         app.diagnosticLog.append("renderer", "resolution=${width}x$height rotation=$rotation")
+        // WebRTC can rotate its decoded frame independently of the viewport; raw HDR cannot.
+        if (rotation != 0) hdr10VideoLayer?.disableHdr()
+        else if (hdr10VideoLayer != null) touchController?.viewport?.setVideoBufferSize(width, height)
         // In legacy mode decoded size still drives the viewport. In bit8 mode EGL draws the new
         // frame, but layout, cursor and hit testing continue to use the real desktop header.
         if (!streamGeometry.acceptsDecodedViewportSize) return
@@ -3274,13 +3410,14 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         //     旧判据要求 `lastFrame > 0` 才认账，于是这一类**永远判成健康** ——
         //     host 侧日志显示会话健在、一直在推流，客户端却是一张黑屏，回前台也不重连。
         val now = SystemClock.elapsedRealtime()
-        val lastFrame = lastFrameAtMs.get()
+        val lastFrame = lastPictureFrameAtMs(session)
         val sessionAge = if (sessionStartedAtMs.get() > 0) now - sessionStartedAtMs.get() else 0L
         val framesStopped = session != null && lastFrame > 0 &&
             now - lastFrame > STALE_FRAME_AFTER_MS
         val neverDrewAnything = session != null && lastFrame == 0L && !firstFrameDrawn.get() &&
             sessionAge > FIRST_FRAME_GRACE_MS
-        val sessionLooksStale = framesStopped || neverDrewAnything
+        // Returning from Wi-Fi settings must not tear down an ICE handover in progress.
+        val sessionLooksStale = neverDrewAnything || (framesStopped && session?.isMigratingNetwork != true)
         if (session != null) {
             app.diagnosticLog.append(
                 "lifecycle",
@@ -3306,6 +3443,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     }
 
     override fun onDestroy() {
+        runCatching { routes?.stop() }
+        routes = null
         connectionPreparing = false
         releaseSessionKeyboard()
         session?.close("界面已销毁，连接已断开")
@@ -3349,6 +3488,9 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         //   于是刚回来又重连一次 —— 会变成来回重连的循环。
         lastFrameAtMs.set(0)
     }
+
+    private fun lastPictureFrameAtMs(owner: RtcSession?): Long =
+        maxOf(lastFrameAtMs.get(), owner?.lastHdr10FrameAtMs ?: 0L)
 
     private fun showStatus(message: String, error: Boolean = false) {
         statusView.setTextColor(if (error) Color.rgb(255, 130, 130) else Color.WHITE)
@@ -4321,15 +4463,24 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
     private fun showDisplayPicker() {
         val active = session ?: return
         val targets = displays.targets
+        val modes = displayModes
+        val virtualRequestHint = when {
+            modes == null -> "还没收到主机的虚拟屏能力，暂不能从手机开启。"
+            !modes.virtualRequestable -> "主机未声明可从手机开启虚拟屏。"
+            else -> null
+        }
         if (targets == null) {
             infoDialog(
                 "远程屏幕",
-                "本次连接还没有收到主机的屏幕列表。",
+                listOfNotNull("本次连接还没有收到主机的屏幕列表。", virtualRequestHint).joinToString("\n"),
             )
             return
         }
         if (targets.targets.isEmpty()) {
-            infoDialog("远程屏幕", "主机当前没有可抓取的屏幕。")
+            infoDialog(
+                "远程屏幕",
+                listOfNotNull("主机当前没有可抓取的屏幕。", virtualRequestHint).joinToString("\n"),
+            )
             return
         }
         var dialog: AlertDialog? = null
@@ -4436,12 +4587,10 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
         dialog = AlertDialog.Builder(this)
             .setTitle("远程屏幕")
             .setMessage(
-                if (offerVirtualDisplay) {
-                    "主机上报 ${targets.targets.size} 块屏，点一下即可切换。\n" +
-                        "当前只有实体屏可抓 —— 上面那个按钮会让主机开虚拟屏并切过去。"
-                } else {
-                    "点一下即可切换（主机上报 ${targets.targets.size} 块屏）"
-                },
+                listOfNotNull(
+                    "主机上报 ${targets.targets.size} 块屏，点一下即可切换。",
+                    if (offerVirtualDisplay) "可请求主机开启虚拟屏并切过去。" else virtualRequestHint,
+                ).joinToString("\n"),
             )
             .setView(scroll)
             .setNegativeButton("关闭", null)
@@ -4465,192 +4614,6 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      * ★ 主机支持与否只认 [DisplayModes.clipboardHistory]：旧主机对不认识的 input type 是
      *   **结束会话**，所以没看到这一位时连"空面板"都不该显示成"没有历史"。
      */
-    /**
-     * 解锁面板（host 0.8.21+）。
-     *
-     * 为什么需要这一整块：Windows 的锁屏界面**拒绝一切合成输入**（`SendInput` 无论哪种形态都返回
-     * ERROR_ACCESS_DENIED，2026-10-23 实测十种形态 + 两种线程编排全被拒），所以没有任何"不装驱动"
-     * 的用户态办法能往锁屏里打字。唯一被 Windows 放行的路是 RDP —— 而 RDP 认证通过后**本身就是已
-     * 解锁状态**，主机再 `tscon` 把会话交回物理控制台，屏幕就停在桌面上。
-     *
-     * 界面分两种情况：
-     *  - 本机已存过凭据 → 一个「解锁」按钮，点了就发请求；
-     *  - 没存过 → 账号 + 密码两个输入框（账号预填，见 [detectAccountIdentity]）。
-     *
-     * ★★ 绝不自动触发。锁屏是用户意图（包括他自己按 Win+L），自动解锁会让那个意图失效。
-     */
-    private fun showRemoteUnlockPanel() {
-        val modes = displayModes
-        if (modes == null || !modes.remoteUnlock) {
-            infoDialog(
-                "解锁电脑",
-                "这台主机还不能自己解锁。\n\n" +
-                    "需要 host 0.8.21 及以上版本。旧版仍可用：在电脑旁直接用 RDP 客户端连 " +
-                    "3389，认证后跑 _unlock-to-console.bat。",
-            )
-            return
-        }
-
-        var dialog: AlertDialog? = null
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(4))
-        }
-
-        val status = textView(13f, Color.rgb(150, 160, 176)).apply {
-            text = "解锁时电脑会短暂切换到 RDP，完成后自动交回物理显示器。"
-            setPadding(0, dp(4), 0, dp(10))
-        }
-
-        // ---- account + password (only when they might be needed) ----
-        //
-        // ★ Shown unconditionally on first use: the client cannot know whether this machine has a
-        //   stored credential (the Host does not report that, by design — it is per-machine state
-        //   that changes whenever the password changes). Entering it again is harmless: the Host
-        //   validates and overwrites.
-        val identity = top.ozaoza.remoe.unlock.suggestWindowsAccount(this)
-        val accountField = EditText(this).apply {
-            hint = "Windows 账号"
-            setText(identity.user)
-            setSingleLine(true)
-            inputType = android.text.InputType.TYPE_CLASS_TEXT
-        }
-        val passwordField = EditText(this).apply {
-            hint = "Windows 密码（不是 PIN）"
-            setSingleLine(true)
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-
-        val accountHint = textView(11f, Color.rgb(140, 150, 166)).apply {
-            text = if (identity.microsoftAccount) {
-                "微软账户：填邮箱（已自动填好）。Windows Hello 的 PIN 不能用在这里。"
-            } else {
-                "本地账户：填本机用户名。PIN 不能用在这里。"
-            }
-            setPadding(0, dp(2), 0, dp(8))
-        }
-
-        content.addView(status)
-        content.addView(accountHint)
-        content.addView(accountField)
-        content.addView(passwordField)
-
-        dialog = AlertDialog.Builder(this)
-            .setTitle("解锁电脑")
-            .setView(content)
-            .setNegativeButton("取消", null)
-            .setNeutralButton("保存密码", null)
-            .setPositiveButton("解锁", null)
-            .create()
-
-        dialog.setOnShowListener {
-            val d = dialog ?: return@setOnShowListener
-
-            // 保存密码：只存凭据，不发解锁。
-            d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                val user = accountField.text.toString().trim()
-                val password = passwordField.text.toString()
-                if (user.isEmpty() || password.isEmpty()) {
-                    showStatus("账号和密码都要填")
-                    return@setOnClickListener
-                }
-                val sent = session?.sendUnlockCredential(user, password) == true
-                passwordField.setText("")
-                app.diagnosticLog.append(
-                    "unlock",
-                    "保存密码 clicked: sent=$sent session=${if (session == null) "null" else "present"}",
-                )
-                showStatus(
-                    if (sent) "已发送给电脑校验并保存（DPAPI 加密）"
-                    else "发送失败：主机可能不支持或连接已断开",
-                )
-            }
-
-            // 解锁：先存凭据（如果有填），再发解锁请求。
-            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val user = accountField.text.toString().trim()
-                val password = passwordField.text.toString()
-                // ★ Diagnostic: on 2026-10-25 the Host received nothing and the panel still said
-                //   "正在准备解锁…", which could mean either "the click never ran" or "the send was
-                //   refused". This line separates the two.
-                app.diagnosticLog.append(
-                    "unlock",
-                    "解锁 button clicked: user=${if (user.isEmpty()) "(empty)" else "filled"} " +
-                        "password=${if (password.isEmpty()) "(empty)" else "filled"} " +
-                        "session=${if (session == null) "null" else "present"}",
-                )
-                if (user.isNotEmpty() && password.isNotEmpty()) {
-                    if (session?.sendUnlockCredential(user, password) != true) {
-                        // ★ Name the actual cause instead of "发送失败": on 2026-10-25 the panel said
-                        //   "正在准备解锁…" while the Host had received nothing, because the
-                        //   capability had never been advertised and the send was refused locally.
-                        status.text = if (session == null) {
-                            "凭据没发出去：连接已断开"
-                        } else {
-                            "凭据没发出去：这台电脑不支持自动解锁（需要 host 0.8.21+）"
-                        }
-                        return@setOnClickListener
-                    }
-                    rememberWindowsAccount(this, user)
-                    passwordField.setText("")
-                }
-                val requested = session?.sendRequestRemoteUnlock() == true
-                if (!requested) {
-                    status.text = if (session == null) {
-                        "解锁请求没发出去：连接已断开，重连后再试"
-                    } else {
-                        "解锁请求没发出去：这台电脑不支持自动解锁（需要 host 0.8.21+）"
-                    }
-                    return@setOnClickListener
-                }
-                status.text = "已请求解锁，正在等待电脑…"
-                d.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
-            }
-        }
-
-        remoteUnlockDialog = dialog
-        dialog.show()
-    }
-
-    /**
-     * Renders one unlock progress report from the Host.
-     *
-     * ★ Shows the *specific* reason, not just "失败": "没存过密码" and "密码错了" send the user to
-     *   completely different next actions, and the Host already distinguishes them.
-     */
-    private fun presentRemoteUnlockState(
-        state: RemoteUnlockState,
-        detail: RemoteUnlockDetail,
-    ) {
-        val message = when (state) {
-            RemoteUnlockState.STARTING -> "正在准备解锁…"
-            RemoteUnlockState.AWAITING_SESSION -> "正在建立 RDP 连接…"
-            RemoteUnlockState.HANDING_BACK -> "正在把桌面交回物理显示器…"
-            RemoteUnlockState.RESTORING -> "正在恢复分辨率和声音设备…"
-            RemoteUnlockState.DONE -> "已解锁"
-            RemoteUnlockState.FAILED -> when (detail) {
-                RemoteUnlockDetail.NOT_LOCKED -> "电脑没有锁屏，不需要解锁"
-                RemoteUnlockDetail.NO_CREDENTIAL -> "电脑还没存过密码，先填一次账号密码"
-                RemoteUnlockDetail.CREDENTIAL_REJECTED -> "电脑拒绝了这组密码（PIN 不能用）"
-                RemoteUnlockDetail.RDP_DISABLED -> "电脑没有开启远程桌面"
-                RemoteUnlockDetail.SESSION_BUSY -> "已有一个 RDP 会话连着，先断开它"
-                RemoteUnlockDetail.TSCON_FAILED -> "交回桌面失败，可能需要手动处理"
-                RemoteUnlockDetail.ALREADY_RUNNING -> "上一次解锁还没结束"
-                else -> "解锁失败（${detail.wireValue}）"
-            }
-            else -> "解锁：${state.wireValue}"
-        }
-        showStatus(message)
-        val dialog = remoteUnlockDialog
-        if (state == RemoteUnlockState.DONE || state == RemoteUnlockState.FAILED) {
-            dialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
-            if (state == RemoteUnlockState.DONE) dialog?.dismiss()
-        } else {
-            dialog?.setMessage(message)
-        }
-    }
-
     private fun showClipboardHistory() {
         val modes = displayModes
         if (modes == null || !modes.clipboardHistory) {
@@ -5121,13 +5084,13 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
             readings += "实际网速" to String.format(Locale.US, "%.1f KB/s", stats.dataRateKBps)
         }
         if (settings.showLoss) {
-            readings += "丢帧事件" to stats.lossEvents.toString()
+            readings += "丢帧事件" to (if (stats.hdr10) "—" else stats.lossEvents.toString())
         }
         if (settings.showCodec) {
             readings += "编码格式" to stats.codec.ifEmpty { "—" }
         }
         if (settings.showDecodeMs) {
-            readings += "解码耗时" to String.format(Locale.US, "%.1f ms", stats.decodeMs)
+            readings += "解码耗时" to (if (stats.hdr10) "—" else String.format(Locale.US, "%.1f ms", stats.decodeMs))
         }
         if (settings.showHostEncodeMs) {
             // "—" rather than "0.0 ms": no value means the Host did not report one (older than 0.8.7,
@@ -5681,6 +5644,8 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
      */
     private fun cancelPendingResumeRetries() {
         resumeRetryGeneration.incrementAndGet()
+        manualInvitePending = false
+        replacementOwner.clear()
         cancelManagedTakeover()
     }
 
@@ -5794,35 +5759,12 @@ class MainActivity : ComponentActivity(), RtcSession.Observer {
          */
         const val PORTRAIT_ACTION_LIST_FRACTION = 0.5f
 
-        /**
-         * 恢复时"申请新邀请"允许试几次、每次等多久。
-         *
-         * ★★ 这个节奏是被**服务端**决定的，不是随手定的：
-         *
-         * `POST /api/client/hosts/{id}/connect` 在 `socket.managedSession` 非空时直接回
-         * **409 `Host is already in use`**。而那个标记挂在 **host 的 WebSocket** 上，
-         * 只在**信号会话被移除**时才清 —— 移除的途径是：客户端 WS 的 `close` 事件、
-         * 服务端心跳（30s 一轮）踢掉不回的连接、或空闲清扫（`sessionIdleTimeoutMs = 2 分钟`，
-         * 每 30 秒扫一次）。
-         *
-         * ⇒ **客户端一旦"不干净地消失"**（App 被冻结/被杀，WS 没能发出 close 帧），
-         *   服务端最长要 **~2.5 分钟**才释放那个 host。
-         * ⇒ 这期间任何 connect 都是 409 ⇒ **拿不到邀请 ⇒ 黑屏 / 连不回来**。
-         * ⇒ 也解释了为什么"**杀掉 App 就能连回来**"：进程一死，操作系统立刻关掉 socket，
-         *   服务端马上释放。
-         *
-         * 所以：**这段等待只能用"等"跨过去。** 试一次就放弃，等于把用户丢在窗口里。
-         * 12 次 × 最多 20 秒 ≈ 2.5 分钟，刚好覆盖服务端的释放窗口。
-         */
-        const val MAX_RESUME_INVITE_ATTEMPTS = 12
+        // InviteRetryWindow owns the per-request backoff and the long release budget.
 
         /** 日志 / Toast 里区分"邀请是谁要的"。 */
         const val TAG_MANUAL = "connect"
         const val TAG_RESUME = "resume"
 
-        /** 申请邀请失败后的退避步长；第 n 次等 `min(n × 步长, 上限)`。 */
-        const val RESUME_INVITE_RETRY_DELAY_MS = 4_000L
-        const val RESUME_INVITE_RETRY_MAX_DELAY_MS = 20_000L
 
         /**
          * 连上之后多久还没收到第一帧，就判定"起不来"并重建整条管线。

@@ -140,7 +140,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Get-HostStatus.ps1
 4. 按住一个修饰键时锁屏，再解锁，确认没有粘住 Ctrl/Alt/Shift；断线重连后也应正常。
 5. 触发正常 UAC 提示，确认能看到并点击；退出 UAC 后画面恢复。
 6. 已经锁屏时断开客户端，再重新连接，确认可以重新看到 PIN 页面。
-7. 保留本地恢复方式后重启 Host，等待 Windows / 网络 / 延迟启动服务就绪（通常几十秒至数分钟），登录前尝试连接。BitLocker 启动前 PIN 不属于 Windows 桌面，不支持。
+7. 保留本地恢复方式后重启 Host，确认服务为“自动”（非延迟启动）。本机先不要登录，待 Windows 和网络就绪后，从手机连接并验证登录画面及输入。BitLocker 启动前 PIN 不属于 Windows 桌面，不支持。
 8. 如需注销 / 切换用户，测试新会话建立后客户端重连。跨 Session 切换会重启 worker，因此会中断当前连接，不保证无缝切换。
 
 如果仍黑屏或无法输入，先确认连的是新版 SYSTEM 服务设备而不是旧用户进程，再收集日志中 Desktop worker attached to Default / Winlogon、Win32 错误码及显卡驱动信息。

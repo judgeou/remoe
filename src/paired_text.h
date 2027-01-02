@@ -19,6 +19,15 @@ inline constexpr std::size_t kMaxCommitBytes = 4096;
 
 enum class Disposition { Unchanged, Converted, Drop };
 
+// Final check before desktop dispatch, including when TEXT was not negotiated.
+// RTXT permits a backspace-only edit with zero payload.
+inline bool valid_edit(const protocol::TextInputHeader& header, std::size_t size) noexcept {
+    return header.magic == protocol::kTextInputMagic && header.version == protocol::kVersion &&
+           header.header_size == sizeof(header) && header.backspaces <= 4096 &&
+           header.payload_size <= protocol::kMaxTextInputSize &&
+           size == sizeof(header) + header.payload_size;
+}
+
 namespace detail {
 
 inline std::uint16_t u16(std::span<const std::uint8_t> bytes, std::size_t offset) {

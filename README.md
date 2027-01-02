@@ -80,6 +80,31 @@ Windows 原生客户端另有[从服务端下载文件](docs/file-clipboard.md)�
 - [信令服务生产部署](docs/signaling-server-deployment.md)
 - [WebRTC 技术评估](docs/webrtc-evaluation.md)
 
+## Windows 主机 + Android 手机：首次使用
+
+请使用**同一版本**的 Windows Host 和 Android APK。已有配套成品可跳过构建；仅有 PR 时，需检出该 PR 的同一提交自行构建两端。Windows 需要可用的采集设备和兼容编码器（见下方环境要求），手机需 Android 8.0+、64 位 ARM。
+
+1. 准备可用的 remoe 站点，在浏览器用通行密钥登录。没有站点时先看[信令服务部署](docs/signaling-server-deployment.md)。账号模式不是仅靠两份程序就能离线连接的 IP 直连。
+2. 双击 `remoe_host.exe`，确认管理员授权，填写该站点的信令地址。首次建议选择「手动启动」并使用实体屏，无需虚拟显示驱动。要在锁屏时使用或开机自启，选择「安装为本地服务」。需要声音时勾选「允许发送电脑声音」。
+3. 点「启动」，按提示打开配对网页，在「我的电脑 → 添加 Host」输入本机显示的短期配对码。手动模式下保持主机窗口开启；服务模式下完成安装即可关闭设置窗口。不要同时运行两个 Host。
+4. 安装 APK，在同一站点的网页生成手机绑定二维码，用手机扫码，回网页核对设备和核对码后批准。在手机上完成登录，刷新「我的电脑」并连接。二维码和配对码只供本人使用。
+5. 手机连接前勾选「接收电脑声音」，即可在远程按钮栏点「声音」静音或恢复。静音只影响手机上的远程播放，自动重连保留本次选择。账号连接未请求音频时，首次开启需确认重连。
+
+切网时先尝试维持原有直连；若原路径失效，前台账号会话会尝试获取新邀请。恢复时间取决于网络、旧会话释放和主机重新上线。能登录但没有画面时，请同时检查编码器、UDP 防火墙和两端能否通过 STUN 直连；本项目没有 TURN 中继。
+
+### 从完整 Git 检出构建同一对程序
+
+在安装下方 Windows 工具链的 x64 开发者命令行中，从仓库根目录执行（需要 Ninja）。Android 需 JDK 17、Android SDK Platform 35、Build Tools 35.0.0，设置 `ANDROID_HOME`；首次构建需联网下载 Gradle 依赖。
+
+```powershell
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DREMOE_BUILD_CLIENT=OFF -DBUILD_TESTING=OFF
+cmake --build build-host --target remoe_host
+cd android-client
+.\gradlew.bat -PpairedV12=true :app:assembleDebug
+```
+
+输出为 `build-host/remoe_host.exe` 和 `android-client/app/build/outputs/apk/debug/app-debug.apk`。`pairedV12` 仅用于调试包与常规客户端并存，不是协议或功能开关。自编译调试包不等于官方签名包，不能用不同签名覆盖同包名应用；公开分发请参阅 [Android 签名说明](android-client/README.md#自行管理-release-签名)。
+
 ## 环境要求
 
 - Windows 10/11 x64
@@ -269,7 +294,7 @@ Session 0 中运行桌面捕获。
 
 安装器会先把 Host 可执行文件复制到继承管理员写权限的
 `%ProgramFiles%\remoe`；不要让 LocalSystem 服务直接运行普通用户可写的 `build-local` 文件。服务名为
-`remoe-host`，启动类型为“自动（延迟启动）”。首次 worker 启动时可能出现新的配对码：
+`remoe-host`，启动类型为“自动”（不延迟）。重新安装也会清除旧版的延迟启动标志。首次 worker 启动时可能出现新的配对码：
 LocalSystem 使用 `%SystemRoot%\System32\config\systemprofile` 下独立的 DPAPI 身份，不会读取当前
 登录用户保存的 `%LOCALAPPDATA%\remoe\host-identity.bin`。重新执行安装命令会停止服务、更新路径和
 参数、复制最新构建后再启动；因此重新编译或更换信令地址后也应重新执行一次。

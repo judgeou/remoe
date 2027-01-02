@@ -1077,7 +1077,8 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
 
     Impl(Configuration config, Callbacks callback_set)
         : configuration(std::move(config)), callbacks(std::move(callback_set)),
-          paired_control(configuration.paired_control, configuration.paired_file) {}
+          paired_control(configuration.paired_control, configuration.paired_file,
+                         configuration.enable_video_data_channel, configuration.paired_hdr10) {}
 
     void initialize() {
         if (configuration.paired_control && configuration.role != Role::Answerer) {
@@ -1137,7 +1138,9 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
                     description.addAttribute(weak::capability);
                 LocalDescription local{std::string(description), description.typeString()};
                 if (self->configuration.paired_control && local.type == "answer") {
-                    paired_wire::advertise_answer(local.sdp, self->configuration.paired_file);
+                    paired_wire::advertise_answer(local.sdp, self->configuration.paired_file,
+                                                  self->configuration.enable_video_data_channel,
+                                                  self->configuration.paired_hdr10);
                 }
                 invoke_callback(self->callbacks.on_local_description, std::move(local));
             }
@@ -1309,6 +1312,10 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         }
     }
 
+    bool optional_hdr_video() const noexcept {
+        return (paired_control.negotiated().client_flags & paired_wire::kClientHdr10) != 0;
+    }
+
     void attach_data_channel(std::shared_ptr<rtc::DataChannel> channel, bool video_data) {
         bool already_attached = false;
         {
@@ -1340,13 +1347,18 @@ struct WebRtcTransport::Impl : std::enable_shared_from_this<WebRtcTransport::Imp
         });
         channel->onClosed([weak_self, video_data] {
             if (const auto self = weak_self.lock()) {
-                if (video_data) self->video_data_open.store(false);
-                else self->open.store(false);
+                if (video_data) {
+                    self->video_data_open.store(false);
+                    if (self->optional_hdr_video()) return; // SDR/RTP + control remain live
+                } else self->open.store(false);
                 self->notify_closed();
             }
         });
-        channel->onError([weak_self](std::string error) {
-            if (const auto self = weak_self.lock()) self->report_error(std::move(error));
+        channel->onError([weak_self, video_data](std::string error) {
+            if (const auto self = weak_self.lock()) {
+                if (video_data && self->optional_hdr_video()) self->video_data_open.store(false);
+                else self->report_error(std::move(error));
+            }
         });
         channel->onMessage(
             [weak_self, video_data](rtc::binary data) {
@@ -1860,7 +1872,7 @@ bool WebRtcTransport::send_video_binary(std::span<const std::uint8_t> message) n
             reinterpret_cast<const rtc::byte*>(message.data()), message.size());
         return true;
     } catch (const std::exception& error) {
-        impl_->report_error(error.what());
+        if (!impl_->optional_hdr_video()) impl_->report_error(error.what());
         return false;
     }
 }

@@ -6,15 +6,19 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 #include <utility>
 
 namespace remoe {
 
+namespace desktop_hdr { class Pipeline; class MonitorCapture; }
+
 class DesktopCapture {
 public:
     explicit DesktopCapture(std::uint32_t output_index);
+    ~DesktopCapture();
 
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
@@ -25,12 +29,25 @@ public:
     [[nodiscard]] std::uint32_t height() const noexcept { return height_; }
     [[nodiscard]] std::int32_t left() const noexcept { return left_; }
     [[nodiscard]] std::int32_t top() const noexcept { return top_; }
+    [[nodiscard]] bool hdr10_output() const noexcept;
+    struct ColorInfo {
+        DXGI_FORMAT source = DXGI_FORMAT_UNKNOWN;
+        bool snapshot = false;
+        bool white_known = false;
+        float inverse_white = 1.0f;
+    };
+    [[nodiscard]] ColorInfo color_info() const noexcept;
+    // One redraw of the last real FP16 image (e.g. a new encoder on a still
+    // desktop). No effect without a valid snapshot from this duplication.
+    void request_replay() noexcept { replay_requested_ = true; }
+    void end_hdr_capture() noexcept;
 
     // Recreate desktop duplication and video processing on another D3D11 device
     // belonging to the same output adapter (used by oneVPL's internal device).
     void use_device(ID3D11Device* device);
 
-    // Returns true when a new desktop image was acquired.
+    // Returns true when the destination contains a valid desktop image, either
+    // freshly acquired or redrawn from a real cached FP16 frame.
     //
     // ★ When it returns false, `no_frame` says WHICH kind of "nothing" this is,
     // and the two are not interchangeable:
@@ -58,6 +75,8 @@ public:
                  std::uint32_t content_height, std::chrono::milliseconds timeout,
                  bool& no_frame);
     [[nodiscard]] bool take_recovered() noexcept { return std::exchange(recovered_, false); }
+    struct Fault { const char* stage = nullptr; HRESULT status = S_OK; };
+    [[nodiscard]] Fault last_fault() const noexcept { return last_fault_; }
 
     // Drops the duplication this object holds on the output.
     //
@@ -91,6 +110,7 @@ public:
     //   光标。GDI 的历史默认相反（它一直开着），所以"客户端没说过"这件事由各自的默认值
     //   决定，而不是在这里统一成一个值。
     void set_cursor_compositing_enabled(bool enabled) noexcept {
+        if (enabled != cursor_compositing_enabled_) request_replay();
         cursor_compositing_enabled_ = enabled;
     }
     [[nodiscard]] bool cursor_compositing_enabled() const noexcept {
@@ -110,7 +130,13 @@ public:
 private:
     friend struct DesktopCaptureFailureTest;
     void create_duplication();
-    [[nodiscard]] HRESULT try_create_duplication();
+    [[nodiscard]] HRESULT try_create_duplication(bool request_hdr = false);
+    [[nodiscard]] HRESULT check_hdr10_output() const noexcept;
+    bool process_frame(ID3D11Texture2D* destination, const D3D11_TEXTURE2D_DESC& dest,
+                       IDXGIResource* resource, const DXGI_OUTDUPL_FRAME_INFO& frame,
+                       std::uint32_t content_width, std::uint32_t content_height, bool& no_frame);
+    bool convert_sc_rgb(ID3D11Texture2D* destination, const D3D11_TEXTURE2D_DESC& dest,
+                        std::uint32_t content_width, std::uint32_t content_height);
     // Returns false on a transient video-processor failure (a resolution change
     // invalidates the cached processor). The caller drops the frame and retries;
     // it must not abort the session.
@@ -148,7 +174,19 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+    const char* duplication_stage_ = "DuplicateOutput";
+    HRESULT extended_duplication_failure_ = S_OK;
+    bool extended_duplication_ = false;
+    DXGI_FORMAT source_format_ = DXGI_FORMAT_UNKNOWN;
+    bool white_known_ = false;
+    std::unique_ptr<desktop_hdr::Pipeline> hdr_;
+    std::unique_ptr<desktop_hdr::MonitorCapture> monitor_capture_;
+    bool replay_requested_ = false;
+    DXGI_OUTDUPL_POINTER_POSITION hdr_pointer_{};
+    std::chrono::steady_clock::time_point next_white_refresh_{};
+    float inverse_sdr_white_ = 1.0f;
     bool recovered_ = false;
+    Fault last_fault_{};
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device_;
     Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context_;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> video_enumerator_;
@@ -170,8 +208,10 @@ private:
     // 统一成"预乘 alpha 的 BGRA"，让绘制端只剩下一件事：采样一张纹理。
     void update_cursor_shape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& shape, const void* pixels,
                              std::uint32_t byte_count);
+    void update_acquired_cursor_shape(const DXGI_OUTDUPL_FRAME_INFO& frame);
     // 把光标画进 destination（此时它已经是本帧的桌面内容）。
-    void composite_cursor(ID3D11Texture2D* destination, const DXGI_OUTDUPL_FRAME_INFO& frame,
+    void composite_cursor(ID3D11DeviceContext* draw, ID3D11Texture2D* destination,
+                          const DXGI_OUTDUPL_POINTER_POSITION& pointer,
                           std::uint32_t content_width, std::uint32_t content_height);
 
     bool cursor_compositing_enabled_ = false;

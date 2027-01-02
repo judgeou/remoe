@@ -17,11 +17,19 @@ internal class PairedWire private constructor(
     // These are sent requests, not confirmation that host adaptation is active.
     val requestsWeakNetwork: Boolean get() = flags and WEAK_NETWORK != 0
     val requestsDynamicResolution: Boolean get() = flags and DYNAMIC_RESOLUTION != 0
+    val requestsHdr10: Boolean get() = flags and HDR10 != 0
+    val requestsHdrSwitch: Boolean get() = flags and HDR_SWITCH != 0
 
-    enum class Answer(val version: Int, val offersAdaptation: Boolean = false) {
+    enum class Answer(
+        val version: Int, val offersAdaptation: Boolean = false, val offersHdr10: Boolean = false,
+        val offersHdrSwitch: Boolean = false,
+    ) {
         LEGACY(Protocol.VERSION),
         PAIRED(PAIRED_VERSION),
         PAIRED_WITH_ADAPTATION(PAIRED_VERSION, true),
+        PAIRED_WITH_HDR10(PAIRED_VERSION, offersHdr10 = true),
+        PAIRED_WITH_BOTH(PAIRED_VERSION, offersAdaptation = true, offersHdr10 = true),
+        PAIRED_WITH_HDR_SWITCH(PAIRED_VERSION, true, true, true),
     }
     class Config internal constructor(val bytes: ByteArray, val session: PairedWire)
 
@@ -31,6 +39,7 @@ internal class PairedWire private constructor(
         when (header.getInt(0)) {
             Protocol.CLIENT_CONFIG_MAGIC -> throw ProtocolException("invalid outbound control path")
             AUTHOR_TEXT_MAGIC -> throw ProtocolException("TEXT was not negotiated")
+            Protocol.UNLOCK_CREDENTIAL_MAGIC -> throw ProtocolException("remote unlock credentials are retired")
         }
         if (version == Protocol.VERSION) return packet
         return packet.copyOf().also { putVersion(it, version) }
@@ -52,28 +61,51 @@ internal class PairedWire private constructor(
         const val DESKTOP_GEOMETRY = 0x100
         const val WEAK_NETWORK = 0x200
         const val DYNAMIC_RESOLUTION = 0x400
+        const val HDR10 = 0x1000
+        const val HDR_SWITCH = 0x2000
         const val LEGACY_FLAGS = 0x3f
         const val PAIRED_FLAGS = LEGACY_FLAGS or DESKTOP_GEOMETRY or
-            WEAK_NETWORK or DYNAMIC_RESOLUTION
+            WEAK_NETWORK or DYNAMIC_RESOLUTION or HDR10 or HDR_SWITCH
         private const val AUTHOR_TEXT_MAGIC = 0x54584554
 
         private const val VERSION_OFFSET = 4
         private const val FLAGS_OFFSET = 24
         private const val PAIRED_ATTRIBUTE = "a=x-remoe-paired"
         private const val ADAPTATION_ATTRIBUTE = "a=x-remoe-adaptation"
+        private const val HDR_ATTRIBUTE = "a=x-remoe-hdr10"
+        private const val SWITCH_ATTRIBUTE = "a=x-remoe-hdr-switch"
 
         fun parseAnswer(sdp: String): Answer {
             var paired: String? = null
             var adaptation: String? = null
             var pairedCount = 0
             var adaptationCount = 0
+            var hdrCount = 0
+            var hdr = false
+            var switchCount = 0
+            var hdrSwitch = false
             for (rawLine in sdp.splitToSequence('\n')) {
                 val line = rawLine.removeSuffix("\r")
                 if (line.startsWith("m=")) {
                     val v12 = pairedCount == 1 && paired == "$PAIRED_ATTRIBUTE:$PAIRED_VERSION"
                     if (!v12) return Answer.LEGACY
                     val offersAdaptation = adaptationCount == 1 && adaptation == "$ADAPTATION_ATTRIBUTE:1"
-                    return if (offersAdaptation) Answer.PAIRED_WITH_ADAPTATION else Answer.PAIRED
+                    return when {
+                        hdrCount == 1 && hdr && offersAdaptation && switchCount == 1 && hdrSwitch ->
+                            Answer.PAIRED_WITH_HDR_SWITCH
+                        hdrCount == 1 && hdr && offersAdaptation -> Answer.PAIRED_WITH_BOTH
+                        hdrCount == 1 && hdr -> Answer.PAIRED_WITH_HDR10
+                        offersAdaptation -> Answer.PAIRED_WITH_ADAPTATION
+                        else -> Answer.PAIRED
+                    }
+                }
+                if (mentionsAttribute(line, SWITCH_ATTRIBUTE)) {
+                    ++switchCount
+                    hdrSwitch = line == "$SWITCH_ATTRIBUTE:1"
+                }
+                if (mentionsAttribute(line, HDR_ATTRIBUTE)) {
+                    ++hdrCount
+                    hdr = line == "$HDR_ATTRIBUTE:1"
                 }
                 if (mentionsAttribute(line, PAIRED_ATTRIBUTE)) {
                     paired = line
@@ -93,6 +125,7 @@ internal class PairedWire private constructor(
             answer: Answer,
             weakNetwork: Boolean = false,
             dynamicResolution: Boolean = false,
+            preferHdr10: Boolean = false,
         ): Config {
             // Callers cannot inject extension (or unknown) bits into the legacy configuration.
             if (config.flags and LEGACY_FLAGS.inv() != 0) throw ProtocolException("unknown legacy Config flags")
@@ -100,6 +133,9 @@ internal class PairedWire private constructor(
             var flags = config.flags
             if (answer.version == PAIRED_VERSION) {
                 flags = flags or DESKTOP_GEOMETRY
+                // Never combine this upgrade with the legacy VCHK-only video mode.
+                if (answer.offersHdr10 && preferHdr10 && flags and 0x04 == 0) flags = flags or HDR10
+                if (answer.offersHdrSwitch && flags and HDR10 != 0) flags = flags or HDR_SWITCH
                 if (answer.offersAdaptation && config.rateControl == VideoRateControl.CBR) {
                     if (weakNetwork) flags = flags or WEAK_NETWORK
                     if (dynamicResolution && flags and DESKTOP_GEOMETRY != 0) flags = flags or DYNAMIC_RESOLUTION

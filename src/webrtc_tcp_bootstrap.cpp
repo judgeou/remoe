@@ -241,6 +241,7 @@ std::unique_ptr<WebRtcTransport> establish_webrtc_over_tcp(
     configuration.paired_control = role == WebRtcTransport::Role::Answerer &&
         state->application_callbacks.paired_control;
     configuration.paired_file = configuration.paired_control && state->application_callbacks.paired_file;
+    configuration.paired_hdr10 = configuration.paired_control && state->application_callbacks.paired_hdr10;
     configuration.allow_system_audio_send = role == WebRtcTransport::Role::Answerer &&
         state->application_callbacks.allow_system_audio_send;
     configuration.ice_servers = std::move(ice_servers);

@@ -27,6 +27,8 @@ data class RtcPerformanceStats(
      * it is newer and we have not subscribed ([RtcSession.setEncodeStatsEnabled]).
      */
     val encodeMs: Double? = null,
+    /** Direct HDR decode has no WebRTC packet-loss or decoder-time counters. */
+    val hdr10: Boolean = false,
 )
 
 internal class RtcPerformanceStatsCalculator {

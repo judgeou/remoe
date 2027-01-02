@@ -51,10 +51,16 @@ int main() {
                 generation = state.generation;
             });
             worker.run([&](auto state) { require(!state.available && leaves == 2, "No repeated release"); });
+            int deliveries = 0;
+            worker.dispatch_input([&](auto) { ++deliveries; });
+            require(deliveries == 0, "Discard input while no desktop is available");
             selected = 0;
             worker.run([&](auto state) {
                 require(state.available && state.generation > generation, "Recover after denial");
             });
+            require(deliveries == 0, "Do not replay rejected input after recovery");
+            worker.dispatch_input([&](auto) { ++deliveries; });
+            require(deliveries == 1, "Only a new event reaches the recovered desktop");
             bool exception_seen = false;
             try { worker.run([](auto) { throw std::runtime_error("task error"); }); }
             catch (const std::runtime_error&) { exception_seen = true; }

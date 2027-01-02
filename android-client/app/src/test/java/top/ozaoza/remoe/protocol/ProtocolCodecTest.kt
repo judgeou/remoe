@@ -245,6 +245,16 @@ class ProtocolCodecTest {
     }
 
     @Test
+    fun retiredUnlockInputRemainsDecodableButCannotBeEncoded() {
+        val golden = hex("494e50540b00180015000000010000000000000007000000")
+        val request = InputEventCodec.decode(golden)
+        assertEquals(InputType.REQUEST_REMOTE_UNLOCK, request.type)
+        assertEquals(1, request.value1)
+        expectProtocolFailure { InputEventCodec.encode(request) }
+        assertProtocolFailure(golden.mutatedU16(8, 22)) { InputEventCodec.decode(it) }
+    }
+
+    @Test
     fun clipboardMatchesUtf8GoldenAndRejectsMalformedFrames() {
         val value = ClipboardText("remoe 剪贴板 🚀", 23u)
         val golden = hex(
@@ -398,6 +408,15 @@ class ProtocolCodecTest {
             ),
             DisplayModesCodec.decode(requestOnly),
         )
+    }
+
+    @Test
+    fun displayModesStillDecodesRetiredUnlockCapability() {
+        val golden = hex("524d4f440b00180041000000800700003804000000000000")
+        val modes = DisplayModesCodec.decode(golden)
+        assertTrue(modes.remoteUnlock)
+        assertTrue(modes.adjustable)
+        assertEquals(1920, modes.currentWidth)
     }
 
     @Test

@@ -44,14 +44,7 @@ data class KeyShortcut(
             KeyShortcut("Win", listOf(LEFT_WIN)),
             KeyShortcut("截图 Win+Shift+S", listOf(LEFT_WIN, LEFT_SHIFT, ShortcutKey(0x1F))),
             /**
-             * Lock the PC from the phone.
-             *
-             * ★★ Nothing unlocks this automatically. Locking is an intent - "I am walking away,
-             * keep this closed" - and an unlock that fired by itself would defeat the point of the
-             * button. The only way back in is pressing the unlock button, which is a separate,
-             * explicit act.
-             *
-             * 0x26 is the Set-1 scan code for 'L'.
+             * Lock the PC from the phone. 0x26 is the Set-1 scan code for 'L'.
              */
             KeyShortcut("锁屏 Win+L", listOf(LEFT_WIN, ShortcutKey(0x26))),
             KeyShortcut("Esc", listOf(ShortcutKey(0x01))),

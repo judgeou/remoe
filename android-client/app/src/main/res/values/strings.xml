@@ -14,6 +14,8 @@
     <string name="remote_session_active">远程桌面已连接</string>
     <string name="remote_session_background_hint">点按返回远程画面</string>
     <string name="paired_network_choices_hint">下次连接生效，仅新版配套主机的 CBR 模式支持。弱网优先可降低帧率；动态分辨率仅调整 AV1 视频，不改电脑桌面尺寸。</string>
+    <string name="auto_hdr10_title">自动 HDR10（实验）</string>
+    <string name="auto_hdr10_hint">下次连接生效。不支持 HDR10、画面无法对齐或发生错误时，继续使用 SDR。</string>
     <string name="background_suspend_seconds">%1$d</string>
     <string name="background_suspend_range">切到后台后挂起的秒数（%1$d–%2$d 秒）</string>
     <string name="background_suspend_error">请输入 %1$d–%2$d 秒</string>

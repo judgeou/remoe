@@ -30,6 +30,7 @@
 // Pure logic, no desktop required, so it runs anywhere.
 
 #include "virtual_display.h"
+#include "virtual_display_identity.h"
 
 #include <cstdio>
 #include <string>
@@ -49,6 +50,71 @@ void expect(bool condition, const std::string& what) {
 
 using remoe::VirtualDisplayManager;
 using Action = VirtualDisplayManager::DisplayAction;
+
+using remoe::detail::VddDiscovery;
+using remoe::detail::VddMatch;
+using remoe::detail::VddState;
+using remoe::detail::observe_vdd_match;
+using remoe::detail::vdd_device_match;
+using remoe::detail::vdd_hardware_match;
+using remoe::detail::vdd_state_satisfies;
+
+// Include the literal's final NUL, as in the actual registry property.
+// MULTI_SZ fixtures specify each entry's terminator explicitly.
+template <std::size_t N>
+constexpr std::wstring_view registry_value(const wchar_t (&value)[N]) {
+    return {value, N};
+}
+
+constexpr auto root_display = L"rOoT\\DISPLAY\\0081";
+constexpr auto mike = registry_value(L"MikeTheTech");
+constexpr auto mtt = registry_value(L"root\\MtTvDd\0");
+constexpr auto bare_mtt = registry_value(L"different-id\0MTTVDD\0");
+
+static_assert(vdd_device_match(true, root_display, mtt, mike) == VddMatch::Yes);
+static_assert(vdd_device_match(true, L"ROOT\\DISPLAY\\0000", bare_mtt,
+                               registry_value(L"mIKETHETECH")) == VddMatch::Yes);
+static_assert(vdd_device_match(false, root_display, mtt, mike) == VddMatch::No);
+static_assert(vdd_device_match(true, L"PCI\\DISPLAY\\0081", mtt, mike) == VddMatch::No);
+static_assert(vdd_device_match(true, L"ROOTED\\DISPLAY\\0081", mtt, mike) == VddMatch::No);
+static_assert(vdd_device_match(true, root_display, mtt,
+                               registry_value(L"Other Vendor")) == VddMatch::No);
+static_assert(vdd_device_match(true, root_display, registry_value(L"ROOT\\Other\0"),
+                               mike) == VddMatch::No);
+static_assert(vdd_hardware_match(registry_value(L"Root\\MttVDD2\0MttVDD-variant\0")) ==
+              VddMatch::No);
+static_assert(vdd_hardware_match(registry_value(L"Root\\MttVDD\\0081\0")) == VddMatch::No);
+static_assert(vdd_hardware_match(registry_value(L"MttVDD\0Root\\MttVDD\0")) == VddMatch::Yes);
+static_assert(vdd_hardware_match(registry_value(L"")) == VddMatch::No);
+static_assert(vdd_hardware_match(registry_value(L"\0")) == VddMatch::No);
+static_assert(vdd_hardware_match(registry_value(L"MttVDD")) == VddMatch::Unknown);
+static_assert(vdd_hardware_match(registry_value(L"MttVDD\0\0Other\0")) == VddMatch::Unknown);
+static_assert(vdd_device_match(true, {}, mtt, mike) == VddMatch::Unknown);
+static_assert(vdd_device_match(true, root_display, {}, mike) == VddMatch::Unknown);
+static_assert(vdd_device_match(true, root_display, mtt, {}) == VddMatch::Unknown);
+static_assert(vdd_device_match(true, root_display, mtt, registry_value(L"MikeTheTech\0Other")) ==
+              VddMatch::Unknown);
+static_assert(vdd_device_match(true, root_display, {}, registry_value(L"Other Vendor")) ==
+              VddMatch::No);
+
+constexpr auto missing = observe_vdd_match(VddDiscovery::Missing, VddMatch::No);
+constexpr auto unique = observe_vdd_match(missing, VddMatch::Yes);
+constexpr auto multiple = observe_vdd_match(unique, VddMatch::Yes);
+constexpr auto ambiguous = observe_vdd_match(unique, VddMatch::Unknown);
+static_assert(missing == VddDiscovery::Missing);
+static_assert(unique == VddDiscovery::Unique);
+static_assert(multiple == VddDiscovery::Multiple);
+static_assert(ambiguous == VddDiscovery::Ambiguous);
+static_assert(observe_vdd_match(unique, VddMatch::No) == VddDiscovery::Unique);
+static_assert(observe_vdd_match(multiple, VddMatch::No) == VddDiscovery::Multiple);
+static_assert(observe_vdd_match(ambiguous, VddMatch::Yes) == VddDiscovery::Ambiguous);
+
+static_assert(vdd_state_satisfies(VddState::Started, true));
+static_assert(!vdd_state_satisfies(VddState::Started, false));
+static_assert(vdd_state_satisfies(VddState::Stopped, false));
+static_assert(!vdd_state_satisfies(VddState::Stopped, true));
+static_assert(!vdd_state_satisfies(VddState::Unknown, false));
+static_assert(!vdd_state_satisfies(VddState::Unknown, true));
 
 std::string action_name(Action action) {
     switch (action) {

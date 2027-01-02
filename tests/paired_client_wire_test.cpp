@@ -98,6 +98,10 @@ void test_selection() {
     using Rate = proto::VideoRateControl;
     check_selection(kMedia, true, true, Rate::Cbr, 0);
     check_selection(kComplete, false, false, Rate::Cbr, 0);
+    std::string hdr_host(kComplete);
+    hdr_host.insert(hdr_host.find("m="), "a=x-remoe-hdr10:1\r\n");
+    check_selection(hdr_host, false, false, Rate::Cbr, 0);
+    check_selection(hdr_host, true, true, Rate::Cbr, host::kClientFile | host::kClientWeakNetwork);
     check_selection(kComplete, true, false, Rate::Cbr, host::kClientFile);
     check_selection(kComplete, false, true, Rate::Cbr, host::kClientWeakNetwork);
     check_selection(kComplete, true, true, Rate::Cbr, host::kClientFile | host::kClientWeakNetwork);

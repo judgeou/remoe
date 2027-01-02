@@ -70,7 +70,8 @@ class SignalWebSocket(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            if (!closedByClient && isManagedConnectionReplacement(code, reason)) {
+            // An exact server replacement can cross a local recovery close. The UI checks ownership.
+            if (isManagedConnectionReplacement(code, reason)) {
                 // Handle the server close frame now: OkHttp onClosed requires our close reply first.
                 listener.onReplaced()
                 webSocket.close(code, null)

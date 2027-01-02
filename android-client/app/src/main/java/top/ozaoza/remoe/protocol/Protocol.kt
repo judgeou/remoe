@@ -61,30 +61,9 @@ object Protocol {
     const val TEXT_INPUT_MAGIC = 0x54585452
     const val TEXT_INPUT_HEADER_SIZE = 20
     const val MAX_TEXT_INPUT_SIZE = 64 * 1024
-    /**
-     * Upper bound on the `user\0password` body of [InputType.UNLOCK_CREDENTIAL].
-     *
-     * 4 KiB matches the retired 0.8.17 implementation, which used the same limit for the same
-     * message. Both are far larger than any real account name plus password, and the Host enforces
-     * the same bound, so an oversized message is a protocol error on both sides rather than a
-     * silently truncated credential (a truncated password would fail at the lock screen with no
-     * explanation).
-     */
-    const val MAX_UNLOCK_CREDENTIAL_SIZE = 4 * 1024
 
-    /**
-     * Client → Host: the Windows password used by the RDP unlock (Host 0.8.21+).
-     *
-     * ★★ **NOT an InputEvent.** It has its own header and magic, exactly like [TEXT_INPUT_MAGIC]:
-     * it carries a payload, and the InputEvent path has none. The Host dispatches on this magic in
-     * `on_binary`. Sending it as an InputEvent with `type = 22` (the first attempt on 2026-10-25)
-     * meant the Host had no such type and dropped it silently - "sent=true" on the phone, nothing
-     * at all in the host log.
-     *
-     * Body: `UTF-8(user) 0x00 UTF-8(password)`.
-     */
+    /** Reserved client → host message magic for retired RDP unlock credentials. */
     const val UNLOCK_CREDENTIAL_MAGIC = 0x434c4e55
-    const val UNLOCK_CREDENTIAL_HEADER_SIZE = 20
 
     /** Host → Client: unlock progress. `state` + `detail`, 20 bytes. See [RemoteUnlockStateCodec]. */
     const val REMOTE_UNLOCK_STATE_MAGIC = 0x53524c55
@@ -130,23 +109,7 @@ object Protocol {
      */
     const val DISPLAY_MODE_FLAG_CLIPBOARD_HISTORY = 1 shl 4
 
-    /**
-     * The Host can unlock the PC itself: it drives a loopback RDP session and hands the desktop
-     * back to the physical console with `tscon` (Host 0.8.21+).
-     *
-     * ★★ Load-bearing, same as the generation flags above: an older Host ends the session over an
-     * unrecognised input type, so the client must not send [InputType.REQUEST_REMOTE_UNLOCK] or
-     * [InputType.UNLOCK_CREDENTIAL] until this bit has been seen. It also decides whether the
-     * unlock entry is offered at all.
-     *
-     * ★ Why RDP is the unlock path: the lock screen rejects synthetic input (`SendInput` returns
-     * ERROR_ACCESS_DENIED; measured 2026-10-23 in ten forms plus two thread arrangements), so no
-     * user-mode driver-free injection works. RDP is the one path Windows allows, and `tscon` hands
-     * the unlocked session back to the real monitor.
-     *
-     * ★ The flag promises the host HAS the code path, not that it will succeed: RDP must be
-     * enabled and the stored credential valid. The result arrives as [RemoteUnlockState].
-     */
+    /** Legacy Host capability bit; decoded for wire compatibility, not acted on. */
     const val DISPLAY_MODE_FLAG_REMOTE_UNLOCK = 1 shl 6
 
     /** Host → Client: where the system cursor is. See [CursorState]. */
@@ -392,45 +355,8 @@ enum class InputType(val wireValue: Int) {
      */
     REQUEST_CLIPBOARD_HISTORY(19),
 
-    /**
-     * Action: ask the Host to unlock the PC by itself.
-     *
-     * `value1` = bitmask of methods the client understands (currently only [UNLOCK_VIA_RDP]);
-     * `value2` and `flags` must be 0. This is an action, not a held state.
-     *
-     * ★★ Only send this once [DisplayModes.remoteUnlock] is true — an older Host ends the session
-     * over an unrecognised input type.
-     *
-     * ★ The Host needs a stored account password; store it first with [UNLOCK_CREDENTIAL]. Without
-     * one the Host answers [RemoteUnlockState.FAILED] with "no stored credential", which is a
-     * normal first-run state, not an error.
-     *
-     * ★★ WHY THIS EXISTS AT ALL: the lock screen refuses synthetic input — `SendInput` returns
-     * ERROR_ACCESS_DENIED no matter which form it takes (measured 2026-10-23: ten forms plus two
-     * thread arrangements, all refused). RDP is the only path Windows leaves open to user mode, and
-     * the Host follows it with `tscon <id> /dest:console` so the session ends up on the physical
-     * monitor, unlocked. Needs no driver and no test signing — which is exactly why it replaced the
-     * virtual-keyboard approach that broke AntiCheatExpert.
-     */
+    /** Retired request; the wire value remains reserved and decodable, but cannot be sent. */
     REQUEST_REMOTE_UNLOCK(21),
-
-    /**
-     * ★★ **The credential is NOT this type.** It travels as its own binary message with magic
-     *    [Protocol.UNLOCK_CREDENTIAL_MAGIC], because it carries a payload and the InputEvent path
-     *    has none. Sending it as `type = 22` was the 2026-10-25 bug: the Host had no such input
-     *    type and dropped it silently. 22 is therefore deliberately NOT defined here, so the two
-     *    can never be confused again.
-     *
-     * ★ Transmitted over the DTLS-encrypted control DataChannel like all control traffic. The Host
-     *   never logs it and never echoes it back; it is validated with `LogonUser` and then stored
-     *   DPAPI-protected, machine scope.
-     *
-     * ★★ This is a REAL security trade-off, and it is the user's to make: a machine-scope DPAPI blob
-     *   can be decrypted by anything running as SYSTEM or Administrator on that machine. That is the
-     *   price of unlocking with no one sitting at the PC. Without it, the unlock has to be done by
-     *   hand from an RDP client.
-     */
-
     ;
 
     companion object {
@@ -441,10 +367,6 @@ enum class InputType(val wireValue: Int) {
             ?: throw ProtocolException("unsupported input type: $value")
     }
 }
-
-// ★ RemoteUnlockState / RemoteUnlockDetail live in RemoteUnlockState.kt, next to the `ULRS`
-//   message that carries them. Declaring them here as well was a redeclaration error — one
-//   definition per type, and the message codec belongs with the type.
 
 enum class SignalType(val wireValue: Int) {
     DESCRIPTION(1),
@@ -566,15 +488,7 @@ data class DisplayModes(
      * to false so a Host that predates the flag is treated as "cannot".
      */
     val clipboardHistory: Boolean = false,
-    /**
-     * The Host can unlock the PC over RDP and hand the desktop back with `tscon` - i.e. it is 0.8.21
-     * or newer.
-     *
-     * ★★ Load-bearing: an older Host ends the session over an unrecognised input type, so neither
-     * [InputType.REQUEST_REMOTE_UNLOCK] nor [InputType.UNLOCK_CREDENTIAL] may be sent, and the unlock
-     * entry must not be offered, until this is true. Defaults to false so a Host that predates the
-     * flag is treated as "cannot".
-     */
+    /** Legacy RDP unlock capability; no action is taken when present. */
     val remoteUnlock: Boolean = false,
 )
 

@@ -21,5 +21,5 @@ target_compile_definitions(remoe_recorder PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_options(remoe_recorder PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-target_link_libraries(remoe_recorder PRIVATE d3d11 dxgi ole32 shell32 user32 gdi32 winmm)
+target_link_libraries(remoe_recorder PRIVATE d3d11 dxgi ole32 shell32 user32 gdi32 winmm windowsapp)
 install(TARGETS remoe_recorder RUNTIME DESTINATION bin)

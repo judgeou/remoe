@@ -112,6 +112,7 @@ public:
         bool paired_control = false;
         // Permission for RFIL and its separate SDP marker; never enables file I/O.
         bool paired_file = false;
+        bool paired_hdr10 = false;
     };
 
     struct LocalDescription {
@@ -199,6 +200,7 @@ public:
         // Local bootstrap inputs; copied into the answerer Configuration.
         bool paired_control = false;
         bool paired_file = false;
+        bool paired_hdr10 = false;
     };
 
     WebRtcTransport(Configuration configuration, Callbacks callbacks);

@@ -250,6 +250,11 @@ include(cmake/PairedRecorder.cmake)
 
 # All capture backends compile the same host loop and need these existing Windows helpers.
 set(REMOE_HOST_WINDOWS_SOURCES
+    src/host_setup.cpp
+    src/host_setup.h
+    src/host_setup.rc
+    src/host_setup_model.h
+    src/host_vdd_install.cpp
     src/secure_desktop.cpp
     src/secure_desktop.h
     # Snapshot/restore of display modes and the default audio endpoint around the RDP
@@ -257,16 +262,7 @@ set(REMOE_HOST_WINDOWS_SOURCES
     # Needs ole32 (already linked) for the audio endpoint COM objects.
     src/desktop_environment.cpp
     src/desktop_environment.h
-    # DPAPI-protected account credential for the RDP unlock. Needs crypt32 (below).
-    src/remote_unlock.cpp
-    src/remote_unlock.h
-    # ★ There is no "remote_unlock_runner" any more. The first version had the host launch
-    #   `mstsc /v:127.0.0.1` itself; Windows refuses that ("你正在运行一个控制台会话") because the
-    #   host worker lives in the console session. The client owns the RDP session instead.
-    # Pre-fills the unlock panel with the Microsoft e-mail (RDP rejects the local name), read from
-    # the interactive user's hive (HKCU under SYSTEM is HKU\.DEFAULT - measured 2026-10-25).
-    src/account_identity.cpp
-    src/account_identity.h
+    src/input_desktop_thread.h
     # Hands an incoming RDP session back to the physical console while the PC is locked. Watches and
     # runs tscon only - it never starts an RDP connection (that is the client's half).
     src/auto_tscon.cpp
@@ -335,10 +331,10 @@ target_link_options(remoe_host PRIVATE
 
 target_link_libraries(remoe_host PRIVATE
     remoe_webrtc_transport
+    newdev winhttp bcrypt wintrust
     advapi32
     cfgmgr32
-    # CryptProtectData / CryptUnprotectData (the RDP credential, remote_unlock.cpp) live in
-    # crypt32.lib, NOT in a "dpapi.lib" - there is no such import library.
+    # Machine-scope Host identity protection.
     crypt32
     d3d11
     dxgi
@@ -355,7 +351,7 @@ target_link_libraries(remoe_host PRIVATE
 remoe_attach_host_files(remoe_host)
 target_compile_definitions(remoe_host PRIVATE REMOE_HOST_PANEL=1)
 target_sources(remoe_host PRIVATE src/paired_host_panel.cpp src/physical_target.cpp src/physical_target.h)
-target_link_libraries(remoe_host PRIVATE user32 gdi32 comctl32 bcrypt iphlpapi)
+target_link_libraries(remoe_host PRIVATE user32 gdi32 comctl32 bcrypt iphlpapi windowsapp)
 remoe_attach_optional_system_audio(remoe_host)
 install(TARGETS remoe_host RUNTIME DESTINATION bin)
 
@@ -432,6 +428,7 @@ if(REMOE_BUILD_X264_HOST)
         $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
     target_link_libraries(remoe_host_x264 PRIVATE
         remoe_webrtc_transport
+        newdev winhttp bcrypt wintrust
         cfgmgr32 crypt32 dxgi hid mmdevapi setupapi
         yuv
         remoe_x264
@@ -504,6 +501,7 @@ target_link_options(remoe_host_gdi PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/MANIFESTUAC:NO>)
 target_link_libraries(remoe_host_gdi PRIVATE
     remoe_webrtc_transport
+    newdev winhttp bcrypt wintrust
     cfgmgr32 crypt32 hid mmdevapi
     advapi32
     d3d11
@@ -654,8 +652,10 @@ if(BUILD_TESTING)
     paired_ui_test(video_yuv420 video_yuv420_test)
     paired_ui_test(stdio_log stdio_log_test)
     paired_ui_test(host_recovery host_recovery_test)
+    paired_ui_test(service_session service_session_test)
     paired_ui_test(session_display session_display_test)
     paired_ui_test(input_desktop_thread input_desktop_thread_test)
+    paired_ui_test(host_setup_test host_setup_test)
     paired_ui_test(isolated_worker isolated_worker_test)
     target_compile_definitions(remoe_input_desktop_thread PRIVATE UNICODE _UNICODE)
     target_link_libraries(remoe_input_desktop_thread PRIVATE user32)
@@ -754,12 +754,7 @@ if(BUILD_TESTING)
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
     add_test(NAME clipboard_history COMMAND remoe_clipboard_history_test)
 
-    # The host's session loop drains queued text messages and hands each one to
-    # inject_text_input(). A message with backspaces > 0 but an EMPTY payload is the
-    # only shape "backspace on an empty type-in box" can take, and it must survive that
-    # drain filter. It did not once: the filter read `payload_size == 0 || ...`, so the
-    # phone showed the delete and the desktop got nothing. The filter lives three lines
-    # inside a very large function, so its DECISION is pinned here instead.
+    # The normalized edit must preserve backspace-only input before desktop dispatch.
     add_executable(remoe_text_input_drain_test
         tests/text_input_drain_test.cpp)
     target_include_directories(remoe_text_input_drain_test PRIVATE src)
@@ -846,7 +841,7 @@ if(BUILD_TESTING)
     # Uses a fake COM object; unlike the capture contract test, no live desktop is acquired.
     add_executable(remoe_frame_release_test tests/desktop_capture_frame_release.cpp)
     target_include_directories(remoe_frame_release_test PRIVATE src)
-    target_link_libraries(remoe_frame_release_test PRIVATE d3d11 dxgi user32 gdi32)
+    target_link_libraries(remoe_frame_release_test PRIVATE d3d11 dxgi user32 gdi32 windowsapp)
     add_test(NAME frame_release COMMAND remoe_frame_release_test)
 
     # Guards the --manage-vdd decision itself. Pure logic (no desktop, no
@@ -894,9 +889,23 @@ if(BUILD_TESTING)
     target_include_directories(remoe_dd_capture_failure_contract_test PRIVATE src)
     target_compile_options(remoe_dd_capture_failure_contract_test PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc /utf-8>)
-    target_link_libraries(remoe_dd_capture_failure_contract_test PRIVATE d3d11 dxgi)
+    target_link_libraries(remoe_dd_capture_failure_contract_test PRIVATE d3d11 dxgi windowsapp)
     add_test(NAME dd_capture_failure_contract COMMAND remoe_dd_capture_failure_contract_test)
 set_tests_properties(dd_capture_failure_contract PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+
+    add_executable(remoe_nvenc_hdr10_smoke
+        tests/nvenc_hdr10_smoke.cpp
+        src/nvenc_encoder.cpp src/nvenc_api_loader.cpp
+        "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoder.cpp"
+        "${NVENC_SAMPLE_DIR}/NvEncoder/NvEncoderD3D11.cpp")
+    target_include_directories(remoe_nvenc_hdr10_smoke PRIVATE src
+        "${NVENC_INTERFACE_DIR}" "${NVENC_SAMPLE_DIR}" "${NVENC_SDK_ROOT}/Samples/Utils")
+    target_compile_definitions(remoe_nvenc_hdr10_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(remoe_nvenc_hdr10_smoke PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/EHsc /utf-8>)
+    target_link_libraries(remoe_nvenc_hdr10_smoke PRIVATE d3d11 dxgi)
+    add_test(NAME nvenc_hdr10_smoke COMMAND remoe_nvenc_hdr10_smoke)
+    set_tests_properties(nvenc_hdr10_smoke PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
     if(REMOE_BUILD_X264_HOST)
         add_executable(remoe_x264_encoder_smoke

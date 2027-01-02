@@ -63,6 +63,18 @@ class RemoteViewportController(
     private var naturalWidth = 0
     private var naturalHeight = 0
 
+    // An opt-in dual SurfaceView/TextureView slot uses a stable buffer size. Never size a
+    // decoder surface to the zoomed desktop: at 12x it can exceed the GPU texture limit.
+    private var bufferWidth = 0
+    private var bufferHeight = 0
+
+    fun setVideoBufferSize(width: Int, height: Int) {
+        if (width <= 1 || height <= 1 || (width == bufferWidth && height == bufferHeight)) return
+        bufferWidth = width
+        bufferHeight = height
+        applyTransform()
+    }
+
     /** Extra pointer slack outside the desktop, so reaching the very edge is easy. */
     var edgePaddingPx: Float = 0f
 
@@ -415,8 +427,10 @@ class RemoteViewportController(
         val drawScale = absoluteDrawScale()
         val drawnWidth = naturalWidth * drawScale
         val drawnHeight = naturalHeight * drawScale
-        val targetWidth = drawnWidth.roundToInt().coerceAtLeast(1)
-        val targetHeight = drawnHeight.roundToInt().coerceAtLeast(1)
+        // Scale the whole slot into exactly the same desktop rectangle used for hit tests,
+        // even when the coded frame is downscaled. Keep the legacy SDR-only layout intact.
+        val targetWidth = if (bufferWidth > 0) bufferWidth else drawnWidth.roundToInt().coerceAtLeast(1)
+        val targetHeight = if (bufferHeight > 0) bufferHeight else drawnHeight.roundToInt().coerceAtLeast(1)
 
         // Only reassign the layout parameters when something actually changed. Reassigning them on
         // every frame invalidates layout each time, which is what let a pan/pinch be interrupted by a

@@ -18,6 +18,7 @@
 //
 // A test-only friend releases the output without depending on the class layout.
 #include "desktop_capture.h"
+#include "desktop_hdr.h"
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -26,6 +27,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,12 +50,142 @@ void check(bool condition, const char* what) {
     if (!condition) ++failures;
 }
 
+void check_hdr_policy() {
+    using namespace remoe::desktop_hdr;
+    DXGI_OUTPUT_DESC1 output{};
+    output.AttachedToDesktop = TRUE;
+    output.Monitor = reinterpret_cast<HMONITOR>(static_cast<ULONG_PTR>(1));
+    output.BitsPerColor = 10;
+    output.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    check(is_hdr10_output(output), "active attached 10-bit BT.2020/PQ is eligible");
+    output.BitsPerColor = 8;
+    check(!is_hdr10_output(output), "8-bit output is not HDR10");
+    output.BitsPerColor = 10;
+    output.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    check(!is_hdr10_output(output), "10-bit SDR is not HDR10");
+    output.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    output.AttachedToDesktop = FALSE;
+    check(!is_hdr10_output(output), "detached HDR output is not eligible");
+    check(select_frame(false, false, true, false) == FrameUse::idle,
+          "pointer-only DXGI update cannot bootstrap a desktop snapshot");
+    check(select_frame(false, true, false, false) == FrameUse::idle,
+          "even an explicit redraw requires a real snapshot");
+    check(select_frame(false, false, false, true) == FrameUse::idle,
+          "a quiet desktop never replays spontaneously");
+    check(select_frame(false, true, false, true) == FrameUse::replay &&
+          select_frame(false, false, true, true) == FrameUse::replay,
+          "explicit replay or opt-in cursor redraw can use the cached image");
+    check(select_frame(true, true, true, true) == FrameUse::fresh,
+          "fresh desktop pixels take priority over replay");
+}
+
+void check_synthetic_sc_rgb(remoe::DesktopCapture& capture) {
+    using Microsoft::WRL::ComPtr;
+    using namespace remoe::desktop_hdr;
+    auto* device = capture.device();
+    auto* context = capture.context();
+    const auto okay = [](Status status) {
+        if (SUCCEEDED(status.hr)) return true;
+        std::printf("  %s: HRESULT=0x%08lX\n", status.stage, static_cast<unsigned long>(status.hr));
+        return false;
+    };
+    const auto module = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto compile = module ? reinterpret_cast<CompileFn>(GetProcAddress(module, "D3DCompile")) : nullptr;
+    check(compile != nullptr, "system runtime shader compiler is available");
+    if (!compile) return;
+
+    constexpr std::uint16_t z = 0, one = 0x3c00, two = 0x4000, four = 0x4400;
+    constexpr UINT w = 16, h = 16;
+    constexpr std::uint16_t pixels[h][w][4] = {{
+        {z,z,z,one}, {one,one,one,one}, {two,two,two,one}, {four,four,four,one}, {one,z,z,one}, {z,z,one,one},
+    }, {
+        {z,z,z,one}, {one,one,one,one}, {two,two,two,one}, {four,four,four,one}, {z,z,z,one}, {z,one,z,one},
+    }};
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = kScRgb;
+    const D3D11_SUBRESOURCE_DATA data{pixels, w * 8, 0};
+    ComPtr<ID3D11Texture2D> source;
+    const HRESULT created = device->CreateTexture2D(&desc, &data, &source);
+    check(okay({"SyntheticSource", created}), "creates a synthetic FP16 texture with no SRV bind flag");
+    if (FAILED(created)) return;
+
+    Pipeline pipe;
+    const bool remembered = okay(pipe.remember(device, context, source.Get(), desc));
+    check(remembered && pipe.has_snapshot(), "copies into an independently owned FP16 snapshot");
+    if (!remembered) return;
+    source.Reset();
+    const auto render_and_read = [&](bool p010, auto&& verify) {
+        auto dst = desc;
+        dst.Format = p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_B8G8R8A8_UNORM;
+        ComPtr<ID3D11Texture2D> encoded, readback;
+        if (!okay({"SyntheticEncoderTexture", device->CreateTexture2D(&dst, nullptr, &encoded)})) return false;
+        dst.Usage = D3D11_USAGE_STAGING;
+        dst.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (!okay({"SyntheticReadback", device->CreateTexture2D(&dst, nullptr, &readback)})) return false;
+        D3D11_PRIMITIVE_TOPOLOGY before{}, after{};
+        context->IAGetPrimitiveTopology(&before);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+        pipe.record(p010, 0.5f);
+        pipe.commands()->CopyResource(encoded.Get(), pipe.target(p010));
+        const bool submitted = okay(pipe.submit(device, context));
+        context->IAGetPrimitiveTopology(&after);
+        context->IASetPrimitiveTopology(before);
+        check(after == D3D11_PRIMITIVE_TOPOLOGY_LINELIST, "conversion preserves immediate graphics state");
+        if (!submitted) return false;
+        context->CopyResource(readback.Get(), encoded.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (!okay({"SyntheticReadbackMap", context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)})) return false;
+        const bool matches = verify(static_cast<const std::uint8_t*>(mapped.pData), mapped.RowPitch);
+        context->Unmap(readback.Get(), 0);
+        return matches;
+    };
+    const bool sdr_ready = okay(pipe.prepare(device, compile, false, w, h));
+    check(sdr_ready && render_and_read(false, [](const std::uint8_t* pixel, UINT) {
+        const auto neutral = [pixel](UINT x) {
+            const auto* p = pixel + x * 4;
+            return p[0] == p[1] && p[1] == p[2] && p[3] == 255;
+        };
+        return neutral(0) && neutral(1) && neutral(2) && neutral(3) && pixel[0] == 0 &&
+               pixel[4] >= 186 && pixel[4] <= 190 && pixel[8] >= 244 && pixel[8] <= 249 &&
+               pixel[12] > pixel[8] && pixel[12] < 255;
+    }), "SDR respects reference white and rolls off highlights");
+
+    const auto p010 = pipe.prepare(device, compile, true, w, h);
+    const std::string_view stage = p010.stage ? p010.stage : "";
+    if (FAILED(p010.hr) && (stage == "HDR10RenderTexture" || stage == "HDR10QueryD3D11Device3" ||
+        stage == "HDR10LumaView" || stage == "HDR10ChromaView") &&
+        (p010.hr == E_INVALIDARG || p010.hr == E_NOINTERFACE ||
+         p010.hr == E_NOTIMPL || p010.hr == DXGI_ERROR_UNSUPPORTED)) {
+        std::printf("  [SKIP] driver cannot render both P010 planes\n");
+        okay(p010);
+    } else {
+        check(okay(p010) && render_and_read(true, [](const std::uint8_t* bytes, UINT pitch) {
+            const auto* y0 = reinterpret_cast<const std::uint16_t*>(bytes);
+            const auto* y1 = reinterpret_cast<const std::uint16_t*>(bytes + pitch);
+            const auto* uv = reinterpret_cast<const std::uint16_t*>(bytes + h * pitch);
+            const auto code = [](std::uint16_t raw, int expected) {
+                return !(raw & 63) && std::abs(static_cast<int>(raw >> 6) - expected) <= 1;
+            };
+            // PQ at 0, 80, 160, 320 nits; last UV pair averages red/blue/black/green.
+            return y0[0] == (64 << 6) && code(y0[1], 490) && code(y0[2], 551) && code(y0[3], 615) &&
+                   code(y0[4], 325) && code(y0[5], 226) && code(y1[4], 64) && code(y1[5], 450) &&
+                   uv[0] == (512 << 6) && uv[1] == (512 << 6) && code(uv[4], 511) && code(uv[5], 530);
+        }), "P010 limited PQ uses both correctly packed planes and centered chroma");
+    }
+    pipe.forget();
+    check(!pipe.has_snapshot(), "invalidation discards the replay source");
+}
+
 } // namespace
 
 int main() {
     // Unbuffered: this harness is meant to run under a test runner that may not
     // flush a crashed process's buffered stdout.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    check_hdr_policy();
     std::printf("DesktopCapture acquire() failure contract\n");
 
     // The setup needs an interactive output and a driver that exposes DXGI
@@ -74,9 +206,10 @@ int main() {
             reason == "IDXGIOutput1::DuplicateOutput failed, HRESULT=0x887A0028";
         std::fprintf(stderr, "%s: desktop capture setup: %s\n",
                      unavailable ? "SKIP" : "FAILED", error.what());
-        return unavailable ? 77 : 1;
+        return unavailable && failures == 0 ? 77 : 1;
     }
     auto& capture = *fixture;
+    check_synthetic_sc_rgb(capture);
     std::printf("  capture constructed (%ux%u)\n", capture.width(), capture.height());
 
     // The destination texture the caller supplies. DesktopCapture::acquire
@@ -90,6 +223,20 @@ int main() {
     description.SampleDesc.Count = 1;
     description.Usage = D3D11_USAGE_DEFAULT;
     description.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (!capture.hdr10_output()) {
+        auto p010 = description;
+        p010.Width = p010.Height = 16;
+        p010.Format = DXGI_FORMAT_P010;
+        p010.BindFlags = 0;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> wrong_output;
+        if (SUCCEEDED(capture.device()->CreateTexture2D(&p010, nullptr, &wrong_output))) {
+            bool idle = true;
+            const bool got = capture.acquire(wrong_output.Get(), 16, 16, std::chrono::milliseconds(0), idle);
+            const auto fault = capture.last_fault();
+            check(!got && !idle && fault.stage && std::string_view(fault.stage) == "HDR10Output" &&
+                  FAILED(fault.status), "P010 against an unconfirmed HDR output fails even while idle");
+        }
+    }
     Microsoft::WRL::ComPtr<ID3D11Texture2D> destination;
     const HRESULT created = capture.device()->CreateTexture2D(&description, nullptr, &destination);
     if (FAILED(created)) {
@@ -161,6 +308,9 @@ int main() {
     check(!threw, "a recreate failure does not throw");
     check(returned_false, "a recreate failure returns false so recovery can run");
     check(!failure_no_frame, "a recreate failure is a failure, not no-frame");
+    const auto fault = capture.last_fault();
+    check(fault.stage && std::string_view(fault.stage) == "DuplicateOutput" && fault.status == E_FAIL,
+          "a recreate failure preserves its operation and HRESULT");
     if (threw) {
         std::printf("  unexpected exception: %s\n", message.c_str());
     }

@@ -12,6 +12,8 @@ namespace remoe {
 // Installs an automatically started LocalSystem broker. The broker launches the
 // actual Host worker in the active interactive Windows session.
 int install_host_service(const std::vector<std::wstring>& worker_arguments);
+void apply_host_service_settings(const std::wstring& expected, bool was_running,
+                                 const std::vector<std::wstring>& args);
 int uninstall_host_service();
 
 // Called only by the Service Control Manager through the internal --service

@@ -1,9 +1,17 @@
 package top.ozaoza.remoe.rtc
 
 import android.content.Context
+import android.media.AudioAttributes
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.EglBase
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.audio.JavaAudioDeviceModule
+
+// Remote desktop sound is media, not a call. Leave the output device to Android.
+internal fun remotePlaybackAttributes(): AudioAttributes = AudioAttributes.Builder()
+    .setUsage(AudioAttributes.USAGE_MEDIA)
+    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+    .build()
 
 class RtcRuntime private constructor(
     val eglBase: EglBase,
@@ -32,9 +40,18 @@ class RtcRuntime private constructor(
             val eglBase = EglBase.create()
             try {
                 val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
-                val peerConnectionFactory = PeerConnectionFactory.builder()
-                    .setVideoDecoderFactory(decoderFactory)
-                    .createPeerConnectionFactory()
+                val audio = JavaAudioDeviceModule.builder(context.applicationContext)
+                    .setAudioAttributes(remotePlaybackAttributes())
+                    .createAudioDeviceModule()
+                val peerConnectionFactory = try {
+                    PeerConnectionFactory.builder()
+                        .setAudioDeviceModule(audio)
+                        .setVideoDecoderFactory(decoderFactory)
+                        .createPeerConnectionFactory()
+                } finally {
+                    // The native factory retains its own reference after creation.
+                    audio.release()
+                }
                 return RtcRuntime(eglBase, decoderFactory, peerConnectionFactory)
             } catch (error: Throwable) {
                 eglBase.release()

@@ -1,5 +1,7 @@
 # Remoe Android
 
+首次使用请先看 [Windows 主机 + Android 手机快速上手](../README.md#Windows-主机--Android-手机首次使用)。以下阶段记录是开发历史，不是首次安装的必经步骤。
+
 原生 Kotlin Android 客户端工程。阶段 A 提供 libwebrtc codec、MediaCodec 和 EGL/GPU
 能力探针。启动 Debug APK 后会自动执行检测；顶部 `RESULT` 应在支持 AV1 的设备上显示 `PASS`。
 
